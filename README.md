@@ -606,14 +606,16 @@ Secret Guard reduces exposure. It is not a sandbox and it does not certify anyth
     imported by another program; a script named through any variable other than
     `$HOME` (`$DIR/x.sh`).
   - *When the working folder is unknown (1.4.1).* In messaging sessions (Telegram, Discord,
-    Slack) Hermes may not record a working folder. Then a relative argument that looks like a
-    script file (has a slash or a file extension, `tool.py`, `scratch/run.sh`, `./run`) is
-    refused, because it cannot be checked. A URL (`https://…`) or a plain word (`dev`, `hello`)
-    is an argument, not a script, and no longer causes a refusal. Field case 2026-12-01: a skill
-    ran `python3 "$HOME/…/extract_x_post.py" '<X link>'` from Telegram; the link was taken for a
-    script and the call was refused. Not seen as a script when the folder is unknown: a relative
-    name with no slash and no extension (`bash runme`). A bare domain with a path and no scheme
-    (`x.com/a/1`) is treated as a script and refused.
+    Slack) Hermes may not record a working folder. The gate then reads the interpreter's options
+    (python, sh/bash/zsh/dash/ksh, perl, ruby, node, php, osascript) to find the script it will
+    run, plus any code file an option loads by path (`node -r ./hook.js`, `bash --rcfile ./rc`).
+    If that file is relative, the call is refused, because it cannot be checked, whatever the
+    name looks like (`python3 extractor`, `bash runme`). Arguments after the script (a URL, a
+    word, another file name) are the script's own and never cause a refusal. Field case
+    2026-12-01: a skill ran `python3 "$HOME/…/extract_x_post.py" '<X link>'` from Telegram; the
+    link was taken for a script and the call was refused. Limits: an interpreter option the
+    gate does not know is read as a flag, so a value after it may be taken for the script and
+    refused; a library named without a path (`ruby -r json`) is not checked.
   - *`$HOME` paths (1.4.1).* `$HOME/x.sh` and `${HOME}/x.sh` are checked like `~/x.sh`. Before
     1.4.1 any `$` in the script argument skipped the check.
   - *Inline code and bare file names (1.4).* In a field test an agent used `execute_code` with

@@ -1144,18 +1144,26 @@ class GatewayFolder(Fixture):
 
     def test_unknown_folder_arguments_are_not_scripts(self):
         """1.4.1 field case (2026-12-01, Telegram): `python3 "<full path>/x.py" '<X link>'` was refused
-        because the link was taken for a script under the unknown folder. A URL or plain word after
-        the script is an argument; a script-shaped relative name still cannot be checked."""
+        because the link was taken for a script under the unknown folder. Arguments after the script
+        operand are the script's own; the operand itself must resolve, whatever its name looks like."""
         tool = self.place("scratch/extract.py", "print('ok')\n")
         okay = self.place("scratch/ok.sh", "echo ok\n")
         why = "working folder could not be established"
         for cmd in (f"python3 '{tool}' 'https://x.com/someone/status/2127695775555608977?s=46'",
-                    f"python3 {tool} https://example.com/a.mp4",
-                    f"python3 {tool} hello world", f"bash {okay} dev",
-                    f"python3 -W ignore {tool}", f"python3 {tool} other.py"):
+                    f"python3 {tool} https://example.com/a.mp4", f"python3 {tool} x.com/a/1",
+                    f"python3 {tool} hello world", f"bash {okay} dev", f"bash {okay} runme",
+                    f"python3 -W ignore {tool}", f"python3 -Wignore -u {tool} other.py",
+                    f"python3 {tool} other.py", f"bash -o pipefail {okay} ./later.sh",
+                    f"bash -e -x {okay} arg", "bash -s dev", "python3 -m http.server 8000",
+                    "python3 - 'https://x.com/a/status/1'", f"node {tool} ./not-run.js"):
             self.assertIsNone(self.hook("terminal", {"command": cmd}, folder=None), cmd)
         for cmd in ("python3 tool.py https://x.com/a/status/1", "sh show.sh", "bash ./run",
-                    "node scratch/app.js"):
+                    "node scratch/app.js", "python3 extractor https://x.com/a/status/1",
+                    "bash runme", "python3 -W ignore extractor", "python3 -u -B extractor",
+                    "bash -o pipefail runme dev", "bash +o history runme", "zsh -- runme",
+                    "perl -I lib tool", "ruby -r json tool", f"node -r ./hook.js {tool}",
+                    "node --require=hook app", "php -f page", "osascript -l JavaScript tool",
+                    f"bash --rcfile ./rc {okay}"):
             self.assertBlocked(self.hook("terminal", {"command": cmd}, folder=None), why)
         bad = self.place("scratch/run_exact.sh", self.LINE, age=0)
         self.assertBlocked(self.hook("terminal", {"command": f"sh {bad} https://x.com/a/status/1"}, folder=None),

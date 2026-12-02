@@ -374,20 +374,87 @@ def _under_unknown(full: str) -> bool:
     return full == UNKNOWN_FOLDER or full.startswith(UNKNOWN_FOLDER + os.sep)
 
 
-# 1.4.1: when the working folder is unknown, only an argument shaped like a script file can make the
-# command uncheckable. A URL or a plain word (`'https://x.com/a/status/1'`, `ignore`, `dev`) is an
-# argument to the script, not the script. Field case 2026-12-01 (Telegram): the X link after the
-# script was resolved under the unknown folder and the whole call was refused.
-_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
-_SCRIPT_SHAPE_RE = re.compile(r"(?:.*/)?[^/]*\.[A-Za-z0-9_]{1,12}")
+# 1.4.1: when the working folder is unknown, the gate must still know which argument is the script.
+# It reads the interpreter's options and takes the script operand (and any code file an option
+# loads by path). That file must resolve, whatever its name looks like; arguments after it (a URL,
+# a word, another file name) are the script's own and are never a reason to refuse. Field case
+# 2026-12-01 (Telegram): the X link after the script was resolved under the unknown folder and the
+# whole call was refused. ChatGPT review of the first 1.4.1 draft: a rule based on how a name looks
+# let `python3 extractor` (no extension) run unchecked.
 _HOME_VAR_RE = re.compile(r"\$(?:HOME\b|\{HOME\})")
+# Per interpreter: short options that take a value, long options that take a value, options after
+# which there is no script file (inline code, a module, standard input), and options whose value is
+# a code file when given as a path.
+_RUNNER_OPTS = {
+    "python": ("WX", {"--check-hash-based-pycs"}, {"-c", "-m", "-"}, set()),
+    "shell": ("oO", {"--rcfile", "--init-file"}, {"-c", "-s", "-"}, {"--rcfile", "--init-file"}),
+    "perl": ("I", set(), {"-e", "-E", "-"}, set()),
+    "ruby": ("IrCEF", set(), {"-e", "-"}, {"-r"}),
+    "node": ("rC", {"--require", "--import", "--loader", "--experimental-loader", "--conditions",
+                    "--input-type", "--eval", "--print"},
+             {"-e", "-p", "--eval", "--print", "-"}, {"-r", "--require", "--import", "--loader",
+                                                    "--experimental-loader"}),
+    "php": ("cdzf", set(), {"-r", "-B", "-R", "-F", "-E", "-a", "-"}, {"-f"}),
+    "osascript": ("lsi", set(), {"-e", "-"}, set()),
+}
 
 
-def _script_shaped(token: str) -> bool:
-    t = token.strip("\"'")
-    if not t or _URL_RE.match(t):
-        return False
-    return "/" in t or bool(_SCRIPT_SHAPE_RE.fullmatch(t))
+def _runner_family(prog: str) -> Optional[str]:
+    if _PYTHON_RE.fullmatch(prog):
+        return "python"
+    if prog in SHELLS:
+        return "shell"
+    return prog if prog in _RUNNER_OPTS else None
+
+
+def _script_operand(prog: str, args: list) -> tuple:
+    """(index of the script operand in args or None, indexes of code files named by options).
+
+    A short-option cluster is read letter by letter: a letter that takes a value ends the cluster,
+    and the rest of the token, or the next token, is the value. `--long=value` carries its value.
+    An option the tables do not know is taken as a flag; if it really took a value, that value is
+    taken for the script, which can only cause a refusal, never a skipped check.
+    """
+    fam = _runner_family(prog)
+    if fam is None:
+        return None, []
+    short_val, long_val, stops, code_opts = _RUNNER_OPTS[fam]
+    code, j = [], 0
+    while j < len(args):
+        a = args[j]
+        if a == "--":
+            return (j + 1 if j + 1 < len(args) else None), code
+        if a in stops or (fam == "shell" and re.fullmatch(r"-[A-Za-z]*[cs][A-Za-z]*", a)):
+            return None, code
+        if a.startswith("--"):
+            name = a.split("=", 1)[0]
+            if name in stops:
+                return None, code
+            if "=" not in a and name in long_val:
+                if name in code_opts and j + 1 < len(args):
+                    code.append(j + 1)
+                j += 2
+                continue
+            j += 1
+            continue
+        if fam == "shell" and a[:1] == "+" and len(a) > 1:
+            j += 2 if a[1:] in ("o", "O") else 1
+            continue
+        if a.startswith("-") and len(a) > 1:
+            letters = a[1:]
+            for k, ch in enumerate(letters):
+                if "-" + ch in stops and fam != "shell":
+                    return None, code
+                if ch in short_val:
+                    if k == len(letters) - 1:            # value is the next token
+                        if "-" + ch in code_opts and j + 1 < len(args):
+                            code.append(j + 1)
+                        j += 1
+                    break
+            j += 1
+            continue
+        return j, code
+    return None, code
 
 
 def _expand_home(token: str) -> str:
@@ -473,25 +540,33 @@ def _local_folder(obj: Any, cwd: Optional[str]) -> Optional[str]:
 
 
 def _script_candidates(toks: list, i: int) -> list:
-    """Arguments that may be the script file this command runs, in the order to try them."""
+    """(argument, must_resolve) pairs that may be the script file this command runs, in order.
+
+    must_resolve marks the script operand and code files loaded by path: when the working folder
+    is unknown and one of these is relative, the command cannot be checked and is refused. The other
+    entries are tried only when the folder is known, in case an option was misread.
+    """
     prog, args, out = os.path.basename(toks[i]), toks[i + 1:], []
     if prog in ("source", "."):
-        out += args[:1]
+        out += [(a, True) for a in args[:1]]
     elif prog in SCRIPT_RUNNERS or _PYTHON_RE.fullmatch(prog):
+        op, code = _script_operand(prog, args)
+        must = set(code) | ({op} if op is not None else set())
+        out += [(args[k], True) for k in sorted(must)]
         for j, a in enumerate(args):
             if a in ("-c", "-e", "-m", "--command", "--eval") or (prog in SHELLS and re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", a)):
                 break                            # inline code or a module, not a file: checked elsewhere
             if a == "--":
-                out += args[j + 1:j + 2]
+                out += [(x, True) for x in args[j + 1:j + 2]]
                 break
             if a == "<":
-                out += args[j + 1:j + 2]
+                out += [(x, True) for x in args[j + 1:j + 2]]
             elif a.startswith("<") and len(a) > 1 and not a.startswith("<<"):
-                out.append(a[1:])
-            elif not a.startswith("-") and len(out) < 4:
-                out.append(a)
+                out.append((a[1:], True))
+            elif not a.startswith("-") and len(out) < 6 and j not in must:
+                out.append((a, False))
     if "/" in toks[i]:
-        out.append(toks[i])
+        out.append((toks[i], True))
     return out
 
 
@@ -508,7 +583,7 @@ def _script_reason(toks: list, i: int, cwd: Optional[str], _depth: int) -> Optio
     this text reaches the model and the log.
     """
     what = "runs a script written or changed in this session"
-    for cand in _script_candidates(toks, i):
+    for cand, must_resolve in _script_candidates(toks, i):
         cand = _expand_home(cand) if cand else cand
         if not cand or "$" in cand or "`" in cand:
             continue
@@ -517,8 +592,8 @@ def _script_reason(toks: list, i: int, cwd: Optional[str], _depth: int) -> Optio
         except (OSError, ValueError):
             continue
         if _under_unknown(full):
-            if not _script_shaped(cand):
-                continue                         # a URL or a plain word: an argument, not the script
+            if not must_resolve:
+                continue                         # an argument to the script, not the script
             return "runs a script by a relative path, and the working folder could not be established to check it"
         try:
             seen = os.stat(full)
