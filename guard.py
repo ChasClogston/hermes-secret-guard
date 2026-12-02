@@ -374,6 +374,32 @@ def _under_unknown(full: str) -> bool:
     return full == UNKNOWN_FOLDER or full.startswith(UNKNOWN_FOLDER + os.sep)
 
 
+# 1.4.1: when the working folder is unknown, only an argument shaped like a script file can make the
+# command uncheckable. A URL or a plain word (`'https://x.com/a/status/1'`, `ignore`, `dev`) is an
+# argument to the script, not the script. Field case 2026-12-01 (Telegram): the X link after the
+# script was resolved under the unknown folder and the whole call was refused.
+_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+_SCRIPT_SHAPE_RE = re.compile(r"(?:.*/)?[^/]*\.[A-Za-z0-9_]{1,12}")
+_HOME_VAR_RE = re.compile(r"\$(?:HOME\b|\{HOME\})")
+
+
+def _script_shaped(token: str) -> bool:
+    t = token.strip("\"'")
+    if not t or _URL_RE.match(t):
+        return False
+    return "/" in t or bool(_SCRIPT_SHAPE_RE.fullmatch(t))
+
+
+def _expand_home(token: str) -> str:
+    """`$HOME/x` and `${HOME}/x` name the user's home folder; the gate checks them like `~/x`.
+    Any other variable is left alone (and the token skipped): its value is not known here."""
+    t = token.strip("\"'")
+    m = _HOME_VAR_RE.match(t)
+    if not m or (len(t) > m.end() and t[m.end()] != "/"):
+        return token
+    return os.path.expanduser("~") + t[m.end():]
+
+
 def _usable_folder(value: Any) -> Optional[str]:
     if isinstance(value, str) and value.strip() and os.path.isabs(value.strip()) and os.path.isdir(value.strip()):
         return os.path.realpath(value.strip())
@@ -483,6 +509,7 @@ def _script_reason(toks: list, i: int, cwd: Optional[str], _depth: int) -> Optio
     """
     what = "runs a script written or changed in this session"
     for cand in _script_candidates(toks, i):
+        cand = _expand_home(cand) if cand else cand
         if not cand or "$" in cand or "`" in cand:
             continue
         try:
@@ -490,6 +517,8 @@ def _script_reason(toks: list, i: int, cwd: Optional[str], _depth: int) -> Optio
         except (OSError, ValueError):
             continue
         if _under_unknown(full):
+            if not _script_shaped(cand):
+                continue                         # a URL or a plain word: an argument, not the script
             return "runs a script by a relative path, and the working folder could not be established to check it"
         try:
             seen = os.stat(full)

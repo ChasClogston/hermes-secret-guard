@@ -1142,6 +1142,39 @@ class GatewayFolder(Fixture):
         self.assertIsNone(self.hook("search_files", {"pattern": "x", "path": os.path.join(self.w, "clean")}, folder=None))
         self.assertBlocked(self.hook("terminal", {"command": "cat sub/prod.env"}, folder=None), "Secret Guard blocked")
 
+    def test_unknown_folder_arguments_are_not_scripts(self):
+        """1.4.1 field case (2026-12-01, Telegram): `python3 "<full path>/x.py" '<X link>'` was refused
+        because the link was taken for a script under the unknown folder. A URL or plain word after
+        the script is an argument; a script-shaped relative name still cannot be checked."""
+        tool = self.place("scratch/extract.py", "print('ok')\n")
+        okay = self.place("scratch/ok.sh", "echo ok\n")
+        why = "working folder could not be established"
+        for cmd in (f"python3 '{tool}' 'https://x.com/someone/status/2127695775555608977?s=46'",
+                    f"python3 {tool} https://example.com/a.mp4",
+                    f"python3 {tool} hello world", f"bash {okay} dev",
+                    f"python3 -W ignore {tool}", f"python3 {tool} other.py"):
+            self.assertIsNone(self.hook("terminal", {"command": cmd}, folder=None), cmd)
+        for cmd in ("python3 tool.py https://x.com/a/status/1", "sh show.sh", "bash ./run",
+                    "node scratch/app.js"):
+            self.assertBlocked(self.hook("terminal", {"command": cmd}, folder=None), why)
+        bad = self.place("scratch/run_exact.sh", self.LINE, age=0)
+        self.assertBlocked(self.hook("terminal", {"command": f"sh {bad} https://x.com/a/status/1"}, folder=None),
+                           "written or changed in this session")
+
+    def test_home_variable_scripts_are_checked(self):
+        """1.4.1: a script named as `$HOME/...` or `${HOME}/...` was skipped (any `$` skipped the
+        check). The home variable is expanded; other variables stay unchecked."""
+        with mock.patch.dict(os.environ, {"HOME": self.w}):
+            self.write_tool("scratch/run_exact.sh", self.LINE)
+            for form in ('$HOME/scratch/run_exact.sh', '"$HOME/scratch/run_exact.sh"', '${HOME}/scratch/run_exact.sh'):
+                for folder in ("session", None):
+                    self.assertBlocked(self.hook("terminal", {"command": f"bash {form} https://x.com/a/status/1"}, folder=folder),
+                                       "written or changed in this session")
+            self.write_tool("scratch/ok.sh", "echo ok\n")
+            for folder in ("session", None):
+                self.assertIsNone(self.hook("terminal", {"command": 'bash "$HOME/scratch/ok.sh" arg'}, folder=folder))
+                self.assertIsNone(self.hook("terminal", {"command": 'bash "$HOMEX/scratch/run_exact.sh"'}, folder=folder))
+
     def test_refusal_names_nothing(self):
         self.write_tool("show.sh", self.LINE)
         for out in (self.hook("terminal", {"command": "sh show.sh"}), self.hook("terminal", {"command": "sh show.sh"}, folder=None)):

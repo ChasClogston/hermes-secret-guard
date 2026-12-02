@@ -603,7 +603,19 @@ Secret Guard reduces exposure. It is not a sandbox and it does not certify anyth
     Hermes restarts. Run it yourself, or restart Hermes after reviewing the edit.
   - *Unsupported inputs, not read:* a script fed through a pipe (`cat x.sh | bash`), a named
     pipe, a device or standard input; a script reached by a command name on `PATH`; a module
-    imported by another program.
+    imported by another program; a script named through any variable other than
+    `$HOME` (`$DIR/x.sh`).
+  - *When the working folder is unknown (1.4.1).* In messaging sessions (Telegram, Discord,
+    Slack) Hermes may not record a working folder. Then a relative argument that looks like a
+    script file (has a slash or a file extension, `tool.py`, `scratch/run.sh`, `./run`) is
+    refused, because it cannot be checked. A URL (`https://…`) or a plain word (`dev`, `hello`)
+    is an argument, not a script, and no longer causes a refusal. Field case 2026-12-01: a skill
+    ran `python3 "$HOME/…/extract_x_post.py" '<X link>'` from Telegram; the link was taken for a
+    script and the call was refused. Not seen as a script when the folder is unknown: a relative
+    name with no slash and no extension (`bash runme`). A bare domain with a path and no scheme
+    (`x.com/a/1`) is treated as a script and refused.
+  - *`$HOME` paths (1.4.1).* `$HOME/x.sh` and `${HOME}/x.sh` are checked like `~/x.sh`. Before
+    1.4.1 any `$` in the script argument skipped the check.
   - *Inline code and bare file names (1.4).* In a field test an agent used `execute_code` with
     `open('app.env')` and was not stopped: inline code was only tested for names with a slash or a
     leading dot. A quoted name with no spaces that has a file extension (or is a standard
