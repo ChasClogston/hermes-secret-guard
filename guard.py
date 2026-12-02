@@ -588,8 +588,8 @@ def _script_candidates(toks: list, i: int) -> list:
             elif not a.startswith("-") and not _REDIRECT_RE.match(a) and len(out) < 6 and j != op:
                 out.append((a, False))
     if "/" in toks[i]:
-        out.append((toks[i], True))
-    return out
+        out.append((toks[i], True))              # the program itself, run by path
+    return [c for c in out if c[1]] + [c for c in out if not c[1]]   # every required file before any optional one
 
 
 def _same_file(a: os.stat_result, b: os.stat_result) -> bool:

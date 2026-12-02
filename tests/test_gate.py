@@ -1177,6 +1177,10 @@ class GatewayFolder(Fixture):
             for cmd in (f"node -r {bad} {tool}", f"node --require={bad} {tool}", f"bash --rcfile {bad} {okay}"):
                 self.assertBlocked(self.hook("terminal", {"command": cmd}, folder=folder), "written or changed in this session")
             self.assertIsNone(self.hook("terminal", {"command": f"python3 {tool} {bad}"}, folder=folder))  # an argument, not run
+        fake = self.place("scratch/python3", self.LINE, age=0)   # a program run by path is checked too
+        for folder in ("session", None):
+            for cmd in (f"{fake} {tool}", f"{fake} {tool} {okay} https://x.com/a/status/1", f"{fake} -W ignore {tool}"):
+                self.assertBlocked(self.hook("terminal", {"command": cmd}, folder=folder), "written or changed in this session")
 
     def test_home_variable_scripts_are_checked(self):
         """1.4.1: a script named as `$HOME/...` or `${HOME}/...` was skipped (any `$` skipped the
