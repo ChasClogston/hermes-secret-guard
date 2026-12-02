@@ -616,6 +616,10 @@ Secret Guard reduces exposure. It is not a sandbox and it does not certify anyth
     link was taken for a script and the call was refused. Limits: an interpreter option the
     gate does not know is read as a flag, so a value after it may be taken for the script and
     refused; a library named without a path (`ruby -r json`) is not checked.
+  - *`~` in the configured folder (1.4.1).* `terminal.cwd: ~/Projects` reaches plugins with the
+    `~` unexpanded. Before 1.4.1 the gate rejected it, so every messaging session on that profile
+    had an unknown folder; that was the root cause of the 2026-12-01 Telegram refusal. `~` and
+    `~/x` are now expanded as Hermes expands them. `~user/x` is not.
   - *`$HOME` paths (1.4.1).* `$HOME/x.sh` and `${HOME}/x.sh` are checked like `~/x.sh`. Before
     1.4.1 any `$` in the script argument skipped the check.
   - *Inline code and bare file names (1.4).* In a field test an agent used `execute_code` with

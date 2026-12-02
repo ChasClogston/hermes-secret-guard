@@ -1256,6 +1256,20 @@ class SessionFolderLookup(unittest.TestCase):
             guard._session_cwd("")
         self.assertEqual(seen, [None])
 
+    def test_home_relative_folder_is_expanded(self):
+        """1.4.1 root cause (2026-12-01 Telegram): `terminal.cwd: ~/Projects` reached the plugin as text
+        with `~`; it was not absolute, so every gateway session's folder was unknown."""
+        home, leaf = os.path.split(self.other)
+        with mock.patch.dict(os.environ, {"HOME": home}):
+            with self.hermes(terminal=None, plugin="~/" + leaf):
+                self.assertEqual(guard._session_cwd("t"), self.other)
+            with self.hermes(terminal="~/" + leaf, plugin=""):
+                self.assertEqual(guard._session_cwd("t"), self.other)
+            with self.hermes(terminal=None, plugin="~/no-such-folder-here"):
+                self.assertIsNone(guard._session_cwd("t"))
+            with self.hermes(terminal=None, plugin="~" + leaf):            # ~user form: not expanded
+                self.assertIsNone(guard._session_cwd("t"))
+
     def test_unknown_in_a_gateway(self):
         with self.hermes(terminal=None, plugin=""):
             self.assertIsNone(guard._session_cwd("t"))

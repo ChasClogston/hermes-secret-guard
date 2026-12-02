@@ -488,8 +488,16 @@ def _expand_home(token: str) -> str:
 
 
 def _usable_folder(value: Any) -> Optional[str]:
-    if isinstance(value, str) and value.strip() and os.path.isabs(value.strip()) and os.path.isdir(value.strip()):
-        return os.path.realpath(value.strip())
+    """An existing local directory, as a real path. `~` and `~/x` are expanded as Hermes expands them:
+    `terminal.cwd: ~/Projects` reaches plugins unexpanded (1.4.1 root cause of the 2026-12-01 Telegram
+    refusal: every gateway session on that profile had an "unknown" folder)."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    v = value.strip()
+    if v == "~" or v.startswith("~/"):
+        v = os.path.expanduser(v)
+    if os.path.isabs(v) and os.path.isdir(v):
+        return os.path.realpath(v)
     return None
 
 
