@@ -1142,6 +1142,60 @@ class GatewayFolder(Fixture):
         self.assertIsNone(self.hook("search_files", {"pattern": "x", "path": os.path.join(self.w, "clean")}, folder=None))
         self.assertBlocked(self.hook("terminal", {"command": "cat sub/prod.env"}, folder=None), "Secret Guard blocked")
 
+    def test_unknown_folder_arguments_are_not_scripts(self):
+        """1.4.1 field case (2026-12-01, Telegram): `python3 "<full path>/x.py" '<X link>'` was refused
+        because the link was taken for a script under the unknown folder. Arguments after the script
+        operand are the script's own; the operand itself must resolve, whatever its name looks like."""
+        tool = self.place("scratch/extract.py", "print('ok')\n")
+        okay = self.place("scratch/ok.sh", "echo ok\n")
+        why = "working folder could not be established"
+        for cmd in (f"python3 '{tool}' 'https://x.com/someone/status/2127695775555608977?s=46'",
+                    f"python3 {tool} https://example.com/a.mp4", f"python3 {tool} x.com/a/1",
+                    f"python3 {tool} hello world", f"bash {okay} dev", f"bash {okay} runme",
+                    f"python3 -W ignore {tool}", f"python3 -Wignore -u {tool} other.py",
+                    f"python3 {tool} other.py", f"bash -o pipefail {okay} ./later.sh",
+                    f"bash -e -x {okay} arg", "bash -s dev", "python3 -m http.server 8000",
+                    "python3 - 'https://x.com/a/status/1'", f"node {tool} ./not-run.js",
+                    f"python3 {tool} < input.txt", f"python3 {tool} -- ./data.txt",
+                    f"bash {okay} > out.log 2>&1", f"python3 2>/dev/null {tool} arg",
+                    f"python3 > log.txt {tool}", f"bash {okay} <in.txt"):
+            self.assertIsNone(self.hook("terminal", {"command": cmd}, folder=None), cmd)
+        for cmd in ("python3 tool.py https://x.com/a/status/1", "sh show.sh", "bash ./run",
+                    "node scratch/app.js", "python3 extractor https://x.com/a/status/1",
+                    "bash runme", "python3 -W ignore extractor", "python3 -u -B extractor",
+                    "bash -o pipefail runme dev", "bash +o history runme", "zsh -- runme",
+                    "perl -I lib tool", "ruby -r json tool", f"node -r ./hook.js {tool}",
+                    "node --require=hook app", "php -f page", "osascript -l JavaScript tool",
+                    f"bash --rcfile ./rc {okay}", f"node --require=./hook.js {tool}",
+                    f"ruby -r./lib.rb {tool}", f"node --import=./x.mjs {tool}", "bash < run.sh",
+                    "bash -s < run.sh", "python3 2>err.log extractor", "python3 > log extractor"):
+            self.assertBlocked(self.hook("terminal", {"command": cmd}, folder=None), why)
+        bad = self.place("scratch/run_exact.sh", self.LINE, age=0)
+        self.assertBlocked(self.hook("terminal", {"command": f"sh {bad} https://x.com/a/status/1"}, folder=None),
+                           "written or changed in this session")
+        for folder in ("session", None):              # a code file loaded by an option is checked too
+            for cmd in (f"node -r {bad} {tool}", f"node --require={bad} {tool}", f"bash --rcfile {bad} {okay}"):
+                self.assertBlocked(self.hook("terminal", {"command": cmd}, folder=folder), "written or changed in this session")
+            self.assertIsNone(self.hook("terminal", {"command": f"python3 {tool} {bad}"}, folder=folder))  # an argument, not run
+        fake = self.place("scratch/python3", self.LINE, age=0)   # a program run by path is checked too
+        for folder in ("session", None):
+            for cmd in (f"{fake} {tool}", f"{fake} {tool} {okay} https://x.com/a/status/1", f"{fake} -W ignore {tool}"):
+                self.assertBlocked(self.hook("terminal", {"command": cmd}, folder=folder), "written or changed in this session")
+
+    def test_home_variable_scripts_are_checked(self):
+        """1.4.1: a script named as `$HOME/...` or `${HOME}/...` was skipped (any `$` skipped the
+        check). The home variable is expanded; other variables stay unchecked."""
+        with mock.patch.dict(os.environ, {"HOME": self.w}):
+            self.write_tool("scratch/run_exact.sh", self.LINE)
+            for form in ('$HOME/scratch/run_exact.sh', '"$HOME/scratch/run_exact.sh"', '${HOME}/scratch/run_exact.sh'):
+                for folder in ("session", None):
+                    self.assertBlocked(self.hook("terminal", {"command": f"bash {form} https://x.com/a/status/1"}, folder=folder),
+                                       "written or changed in this session")
+            self.write_tool("scratch/ok.sh", "echo ok\n")
+            for folder in ("session", None):
+                self.assertIsNone(self.hook("terminal", {"command": 'bash "$HOME/scratch/ok.sh" arg'}, folder=folder))
+                self.assertIsNone(self.hook("terminal", {"command": 'bash "$HOMEX/scratch/run_exact.sh"'}, folder=folder))
+
     def test_refusal_names_nothing(self):
         self.write_tool("show.sh", self.LINE)
         for out in (self.hook("terminal", {"command": "sh show.sh"}), self.hook("terminal", {"command": "sh show.sh"}, folder=None)):
@@ -1201,6 +1255,20 @@ class SessionFolderLookup(unittest.TestCase):
         with self.hermes(terminal=self.real, seen=seen):
             guard._session_cwd("")
         self.assertEqual(seen, [None])
+
+    def test_home_relative_folder_is_expanded(self):
+        """1.4.1 root cause (2026-12-01 Telegram): `terminal.cwd: ~/Projects` reached the plugin as text
+        with `~`; it was not absolute, so every gateway session's folder was unknown."""
+        home, leaf = os.path.split(self.other)
+        with mock.patch.dict(os.environ, {"HOME": home}):
+            with self.hermes(terminal=None, plugin="~/" + leaf):
+                self.assertEqual(guard._session_cwd("t"), self.other)
+            with self.hermes(terminal="~/" + leaf, plugin=""):
+                self.assertEqual(guard._session_cwd("t"), self.other)
+            with self.hermes(terminal=None, plugin="~/no-such-folder-here"):
+                self.assertIsNone(guard._session_cwd("t"))
+            with self.hermes(terminal=None, plugin="~" + leaf):            # ~user form: not expanded
+                self.assertIsNone(guard._session_cwd("t"))
 
     def test_unknown_in_a_gateway(self):
         with self.hermes(terminal=None, plugin=""):

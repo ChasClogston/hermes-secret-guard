@@ -374,9 +374,130 @@ def _under_unknown(full: str) -> bool:
     return full == UNKNOWN_FOLDER or full.startswith(UNKNOWN_FOLDER + os.sep)
 
 
+# 1.4.1: when the working folder is unknown, the gate must still know which argument is the script.
+# It reads the interpreter's options and takes the script operand (and any code file an option
+# loads by path). That file must resolve, whatever its name looks like; arguments after it (a URL,
+# a word, another file name) are the script's own and are never a reason to refuse. Field case
+# 2026-12-01 (Telegram): the X link after the script was resolved under the unknown folder and the
+# whole call was refused. ChatGPT review of the first 1.4.1 draft: a rule based on how a name looks
+# let `python3 extractor` (no extension) run unchecked.
+_HOME_VAR_RE = re.compile(r"\$(?:HOME\b|\{HOME\})")
+# Per interpreter: short options that take a value, long options that take a value, options after
+# which there is no script file (inline code, a module, standard input), and options whose value is
+# a code file when given as a path.
+_RUNNER_OPTS = {
+    "python": ("WX", {"--check-hash-based-pycs"}, {"-c", "-m", "-"}, set()),
+    "shell": ("oO", {"--rcfile", "--init-file"}, {"-c", "-s", "-"}, {"--rcfile", "--init-file"}),
+    "perl": ("I", set(), {"-e", "-E", "-"}, set()),
+    "ruby": ("IrCEF", set(), {"-e", "-"}, {"-r"}),
+    "node": ("rC", {"--require", "--import", "--loader", "--experimental-loader", "--conditions",
+                    "--input-type", "--eval", "--print"},
+             {"-e", "-p", "--eval", "--print", "-"}, {"-r", "--require", "--import", "--loader",
+                                                    "--experimental-loader"}),
+    "php": ("cdzf", set(), {"-r", "-B", "-R", "-F", "-E", "-a", "-"}, {"-f"}),
+    "osascript": ("lsi", set(), {"-e", "-"}, set()),
+}
+
+
+def _runner_family(prog: str) -> Optional[str]:
+    if _PYTHON_RE.fullmatch(prog):
+        return "python"
+    if prog in SHELLS:
+        return "shell"
+    return prog if prog in _RUNNER_OPTS else None
+
+
+_REDIRECT_RE = re.compile(r"\d*(?:>>?|<<?|&>>?|>&|<&)")
+_CONTROL = frozenset({"|", "||", "&&", ";", "&"})
+
+
+def _script_operand(prog: str, args: list) -> tuple:
+    """(index of the script operand in args or None, code files named by options, as strings).
+
+    A short-option cluster is read letter by letter: a letter that takes a value ends the cluster,
+    and the rest of the token, or the next token, is the value. `--long=value` carries its value.
+    A code-loading option's value is kept whether it is attached (`-r./x.js`, `--require=./x.js`)
+    or separate. Shell redirections (`2>/dev/null`, `> log`) are skipped with their targets, and a
+    control operator ends the interpreter's arguments. An option the tables do not know is taken as
+    a flag; if it really took a value, that value is taken for the script, which can only cause a
+    refusal, never a skipped check.
+    """
+    fam = _runner_family(prog)
+    if fam is None:
+        return None, []
+    short_val, long_val, stops, code_opts = _RUNNER_OPTS[fam]
+    code, j = [], 0
+    while j < len(args):
+        a = args[j]
+        if a in _CONTROL:
+            return None, code
+        m = _REDIRECT_RE.match(a)
+        if m:
+            j += 2 if m.end() == len(a) else 1   # `> log` or `2>/dev/null`: not an argument
+            continue
+        if a == "--":
+            return (j + 1 if j + 1 < len(args) else None), code
+        if a in stops or (fam == "shell" and re.fullmatch(r"-[A-Za-z]*[cs][A-Za-z]*", a)):
+            return None, code
+        if a.startswith("--"):
+            name, eq, val = a.partition("=")
+            if name in stops:
+                return None, code
+            if eq:
+                if name in code_opts and val:
+                    code.append(val)
+                j += 1
+                continue
+            if name in long_val:
+                if name in code_opts and j + 1 < len(args):
+                    code.append(args[j + 1])
+                j += 2
+                continue
+            j += 1
+            continue
+        if fam == "shell" and a[:1] == "+" and len(a) > 1:
+            j += 2 if a[1:] in ("o", "O") else 1
+            continue
+        if a.startswith("-") and len(a) > 1:
+            letters = a[1:]
+            for k, ch in enumerate(letters):
+                if "-" + ch in stops and fam != "shell":
+                    return None, code
+                if ch in short_val:
+                    if k == len(letters) - 1:            # value is the next token
+                        if "-" + ch in code_opts and j + 1 < len(args):
+                            code.append(args[j + 1])
+                        j += 1
+                    elif "-" + ch in code_opts:          # value attached: `-r./hook.js`
+                        code.append(letters[k + 1:])
+                    break
+            j += 1
+            continue
+        return j, code
+    return None, code
+
+
+def _expand_home(token: str) -> str:
+    """`$HOME/x` and `${HOME}/x` name the user's home folder; the gate checks them like `~/x`.
+    Any other variable is left alone (and the token skipped): its value is not known here."""
+    t = token.strip("\"'")
+    m = _HOME_VAR_RE.match(t)
+    if not m or (len(t) > m.end() and t[m.end()] != "/"):
+        return token
+    return os.path.expanduser("~") + t[m.end():]
+
+
 def _usable_folder(value: Any) -> Optional[str]:
-    if isinstance(value, str) and value.strip() and os.path.isabs(value.strip()) and os.path.isdir(value.strip()):
-        return os.path.realpath(value.strip())
+    """An existing local directory, as a real path. `~` and `~/x` are expanded as Hermes expands them:
+    `terminal.cwd: ~/Projects` reaches plugins unexpanded (1.4.1 root cause of the 2026-12-01 Telegram
+    refusal: every gateway session on that profile had an "unknown" folder)."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    v = value.strip()
+    if v == "~" or v.startswith("~/"):
+        v = os.path.expanduser(v)
+    if os.path.isabs(v) and os.path.isdir(v):
+        return os.path.realpath(v)
     return None
 
 
@@ -447,26 +568,36 @@ def _local_folder(obj: Any, cwd: Optional[str]) -> Optional[str]:
 
 
 def _script_candidates(toks: list, i: int) -> list:
-    """Arguments that may be the script file this command runs, in the order to try them."""
+    """(argument, must_resolve) pairs that may be the script file this command runs, in order.
+
+    must_resolve marks the script operand and code files loaded by path: when the working folder
+    is unknown and one of these is relative, the command cannot be checked and is refused. The other
+    entries are tried only when the folder is known, in case an option was misread.
+    """
     prog, args, out = os.path.basename(toks[i]), toks[i + 1:], []
     if prog in ("source", "."):
-        out += args[:1]
+        out += [(a, True) for a in args[:1]]
     elif prog in SCRIPT_RUNNERS or _PYTHON_RE.fullmatch(prog):
+        op, code = _script_operand(prog, args)
+        out += ([(args[op], True)] if op is not None else []) + [(c, True) for c in code]
+        stdin_script = op is None                # only then can `--` or `<` name the script itself
         for j, a in enumerate(args):
+            if a in _CONTROL:
+                break
             if a in ("-c", "-e", "-m", "--command", "--eval") or (prog in SHELLS and re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", a)):
                 break                            # inline code or a module, not a file: checked elsewhere
             if a == "--":
-                out += args[j + 1:j + 2]
+                out += [(x, stdin_script) for x in args[j + 1:j + 2]]
                 break
             if a == "<":
-                out += args[j + 1:j + 2]
+                out += [(x, stdin_script) for x in args[j + 1:j + 2]]
             elif a.startswith("<") and len(a) > 1 and not a.startswith("<<"):
-                out.append(a[1:])
-            elif not a.startswith("-") and len(out) < 4:
-                out.append(a)
+                out.append((a[1:], stdin_script))
+            elif not a.startswith("-") and not _REDIRECT_RE.match(a) and len(out) < 6 and j != op:
+                out.append((a, False))
     if "/" in toks[i]:
-        out.append(toks[i])
-    return out
+        out.append((toks[i], True))              # the program itself, run by path
+    return [c for c in out if c[1]] + [c for c in out if not c[1]]   # every required file before any optional one
 
 
 def _same_file(a: os.stat_result, b: os.stat_result) -> bool:
@@ -482,7 +613,11 @@ def _script_reason(toks: list, i: int, cwd: Optional[str], _depth: int) -> Optio
     this text reaches the model and the log.
     """
     what = "runs a script written or changed in this session"
-    for cand in _script_candidates(toks, i):
+    resolved = False                             # a script operand or code file was found and checked
+    for cand, must_resolve in _script_candidates(toks, i):
+        if resolved and not must_resolve:
+            return None                          # the rest are the script's own arguments
+        cand = _expand_home(cand) if cand else cand
         if not cand or "$" in cand or "`" in cand:
             continue
         try:
@@ -490,6 +625,8 @@ def _script_reason(toks: list, i: int, cwd: Optional[str], _depth: int) -> Optio
         except (OSError, ValueError):
             continue
         if _under_unknown(full):
+            if not must_resolve:
+                continue                         # an argument to the script, not the script
             return "runs a script by a relative path, and the working folder could not be established to check it"
         try:
             seen = os.stat(full)
@@ -510,7 +647,10 @@ def _script_reason(toks: list, i: int, cwd: Optional[str], _depth: int) -> Optio
             if not stat.S_ISREG(before.st_mode):
                 return f"{what} that changed while it was being checked"
             if not tracked and (time.time() - before.st_mtime) >= RECENT_SCRIPT_SECONDS:
-                return None                      # the script is this file, and nobody here wrote it
+                if not must_resolve:
+                    return None                  # the script is this file, and nobody here wrote it
+                resolved = True
+                continue                         # an operand or code file nobody here wrote; check the next
             if _depth >= SHELL_MAX_DEPTH:
                 return f"{what} that is nested too deeply to check"
             if before.st_size > SCRIPT_MAX_BYTES:
@@ -538,7 +678,11 @@ def _script_reason(toks: list, i: int, cwd: Optional[str], _depth: int) -> Optio
         inner = (check_command(text, cwd, _depth + 1) if shell else None) or check_code(text)
         if not inner:
             inner = any(names_secret_file(tok, cwd) for tok in set(re.findall(r"[\w./~-]+", text)))
-        return f"{what} whose contents would be blocked" if inner else None
+        if inner:
+            return f"{what} whose contents would be blocked"
+        if not must_resolve:
+            return None
+        resolved = True
     return None
 
 

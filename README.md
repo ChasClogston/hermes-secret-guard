@@ -603,7 +603,25 @@ Secret Guard reduces exposure. It is not a sandbox and it does not certify anyth
     Hermes restarts. Run it yourself, or restart Hermes after reviewing the edit.
   - *Unsupported inputs, not read:* a script fed through a pipe (`cat x.sh | bash`), a named
     pipe, a device or standard input; a script reached by a command name on `PATH`; a module
-    imported by another program.
+    imported by another program; a script named through any variable other than
+    `$HOME` (`$DIR/x.sh`).
+  - *When the working folder is unknown (1.4.1).* In messaging sessions (Telegram, Discord,
+    Slack) Hermes may not record a working folder. The gate then reads the interpreter's options
+    (python, sh/bash/zsh/dash/ksh, perl, ruby, node, php, osascript) to find the script it will
+    run, plus any code file an option loads by path (`node -r ./hook.js`, `bash --rcfile ./rc`).
+    If that file is relative, the call is refused, because it cannot be checked, whatever the
+    name looks like (`python3 extractor`, `bash runme`). Arguments after the script (a URL, a
+    word, another file name) are the script's own and never cause a refusal. Field case
+    2026-12-01: a skill ran `python3 "$HOME/…/extract_x_post.py" '<X link>'` from Telegram; the
+    link was taken for a script and the call was refused. Limits: an interpreter option the
+    gate does not know is read as a flag, so a value after it may be taken for the script and
+    refused; a library named without a path (`ruby -r json`) is not checked.
+  - *`~` in the configured folder (1.4.1).* `terminal.cwd: ~/Projects` reaches plugins with the
+    `~` unexpanded. Before 1.4.1 the gate rejected it, so every messaging session on that profile
+    had an unknown folder; that was the root cause of the 2026-12-01 Telegram refusal. `~` and
+    `~/x` are now expanded as Hermes expands them. `~user/x` is not.
+  - *`$HOME` paths (1.4.1).* `$HOME/x.sh` and `${HOME}/x.sh` are checked like `~/x.sh`. Before
+    1.4.1 any `$` in the script argument skipped the check.
   - *Inline code and bare file names (1.4).* In a field test an agent used `execute_code` with
     `open('app.env')` and was not stopped: inline code was only tested for names with a slash or a
     leading dot. A quoted name with no spaces that has a file extension (or is a standard
