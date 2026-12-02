@@ -1155,7 +1155,10 @@ class GatewayFolder(Fixture):
                     f"python3 -W ignore {tool}", f"python3 -Wignore -u {tool} other.py",
                     f"python3 {tool} other.py", f"bash -o pipefail {okay} ./later.sh",
                     f"bash -e -x {okay} arg", "bash -s dev", "python3 -m http.server 8000",
-                    "python3 - 'https://x.com/a/status/1'", f"node {tool} ./not-run.js"):
+                    "python3 - 'https://x.com/a/status/1'", f"node {tool} ./not-run.js",
+                    f"python3 {tool} < input.txt", f"python3 {tool} -- ./data.txt",
+                    f"bash {okay} > out.log 2>&1", f"python3 2>/dev/null {tool} arg",
+                    f"python3 > log.txt {tool}", f"bash {okay} <in.txt"):
             self.assertIsNone(self.hook("terminal", {"command": cmd}, folder=None), cmd)
         for cmd in ("python3 tool.py https://x.com/a/status/1", "sh show.sh", "bash ./run",
                     "node scratch/app.js", "python3 extractor https://x.com/a/status/1",
@@ -1163,11 +1166,17 @@ class GatewayFolder(Fixture):
                     "bash -o pipefail runme dev", "bash +o history runme", "zsh -- runme",
                     "perl -I lib tool", "ruby -r json tool", f"node -r ./hook.js {tool}",
                     "node --require=hook app", "php -f page", "osascript -l JavaScript tool",
-                    f"bash --rcfile ./rc {okay}"):
+                    f"bash --rcfile ./rc {okay}", f"node --require=./hook.js {tool}",
+                    f"ruby -r./lib.rb {tool}", f"node --import=./x.mjs {tool}", "bash < run.sh",
+                    "bash -s < run.sh", "python3 2>err.log extractor", "python3 > log extractor"):
             self.assertBlocked(self.hook("terminal", {"command": cmd}, folder=None), why)
         bad = self.place("scratch/run_exact.sh", self.LINE, age=0)
         self.assertBlocked(self.hook("terminal", {"command": f"sh {bad} https://x.com/a/status/1"}, folder=None),
                            "written or changed in this session")
+        for folder in ("session", None):              # a code file loaded by an option is checked too
+            for cmd in (f"node -r {bad} {tool}", f"node --require={bad} {tool}", f"bash --rcfile {bad} {okay}"):
+                self.assertBlocked(self.hook("terminal", {"command": cmd}, folder=folder), "written or changed in this session")
+            self.assertIsNone(self.hook("terminal", {"command": f"python3 {tool} {bad}"}, folder=folder))  # an argument, not run
 
     def test_home_variable_scripts_are_checked(self):
         """1.4.1: a script named as `$HOME/...` or `${HOME}/...` was skipped (any `$` skipped the

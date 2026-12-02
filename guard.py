@@ -407,13 +407,20 @@ def _runner_family(prog: str) -> Optional[str]:
     return prog if prog in _RUNNER_OPTS else None
 
 
+_REDIRECT_RE = re.compile(r"\d*(?:>>?|<<?|&>>?|>&|<&)")
+_CONTROL = frozenset({"|", "||", "&&", ";", "&"})
+
+
 def _script_operand(prog: str, args: list) -> tuple:
-    """(index of the script operand in args or None, indexes of code files named by options).
+    """(index of the script operand in args or None, code files named by options, as strings).
 
     A short-option cluster is read letter by letter: a letter that takes a value ends the cluster,
     and the rest of the token, or the next token, is the value. `--long=value` carries its value.
-    An option the tables do not know is taken as a flag; if it really took a value, that value is
-    taken for the script, which can only cause a refusal, never a skipped check.
+    A code-loading option's value is kept whether it is attached (`-r./x.js`, `--require=./x.js`)
+    or separate. Shell redirections (`2>/dev/null`, `> log`) are skipped with their targets, and a
+    control operator ends the interpreter's arguments. An option the tables do not know is taken as
+    a flag; if it really took a value, that value is taken for the script, which can only cause a
+    refusal, never a skipped check.
     """
     fam = _runner_family(prog)
     if fam is None:
@@ -422,17 +429,28 @@ def _script_operand(prog: str, args: list) -> tuple:
     code, j = [], 0
     while j < len(args):
         a = args[j]
+        if a in _CONTROL:
+            return None, code
+        m = _REDIRECT_RE.match(a)
+        if m:
+            j += 2 if m.end() == len(a) else 1   # `> log` or `2>/dev/null`: not an argument
+            continue
         if a == "--":
             return (j + 1 if j + 1 < len(args) else None), code
         if a in stops or (fam == "shell" and re.fullmatch(r"-[A-Za-z]*[cs][A-Za-z]*", a)):
             return None, code
         if a.startswith("--"):
-            name = a.split("=", 1)[0]
+            name, eq, val = a.partition("=")
             if name in stops:
                 return None, code
-            if "=" not in a and name in long_val:
+            if eq:
+                if name in code_opts and val:
+                    code.append(val)
+                j += 1
+                continue
+            if name in long_val:
                 if name in code_opts and j + 1 < len(args):
-                    code.append(j + 1)
+                    code.append(args[j + 1])
                 j += 2
                 continue
             j += 1
@@ -448,8 +466,10 @@ def _script_operand(prog: str, args: list) -> tuple:
                 if ch in short_val:
                     if k == len(letters) - 1:            # value is the next token
                         if "-" + ch in code_opts and j + 1 < len(args):
-                            code.append(j + 1)
+                            code.append(args[j + 1])
                         j += 1
+                    elif "-" + ch in code_opts:          # value attached: `-r./hook.js`
+                        code.append(letters[k + 1:])
                     break
             j += 1
             continue
@@ -551,19 +571,21 @@ def _script_candidates(toks: list, i: int) -> list:
         out += [(a, True) for a in args[:1]]
     elif prog in SCRIPT_RUNNERS or _PYTHON_RE.fullmatch(prog):
         op, code = _script_operand(prog, args)
-        must = set(code) | ({op} if op is not None else set())
-        out += [(args[k], True) for k in sorted(must)]
+        out += ([(args[op], True)] if op is not None else []) + [(c, True) for c in code]
+        stdin_script = op is None                # only then can `--` or `<` name the script itself
         for j, a in enumerate(args):
+            if a in _CONTROL:
+                break
             if a in ("-c", "-e", "-m", "--command", "--eval") or (prog in SHELLS and re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", a)):
                 break                            # inline code or a module, not a file: checked elsewhere
             if a == "--":
-                out += [(x, True) for x in args[j + 1:j + 2]]
+                out += [(x, stdin_script) for x in args[j + 1:j + 2]]
                 break
             if a == "<":
-                out += [(x, True) for x in args[j + 1:j + 2]]
+                out += [(x, stdin_script) for x in args[j + 1:j + 2]]
             elif a.startswith("<") and len(a) > 1 and not a.startswith("<<"):
-                out.append((a[1:], True))
-            elif not a.startswith("-") and len(out) < 6 and j not in must:
+                out.append((a[1:], stdin_script))
+            elif not a.startswith("-") and not _REDIRECT_RE.match(a) and len(out) < 6 and j != op:
                 out.append((a, False))
     if "/" in toks[i]:
         out.append((toks[i], True))
@@ -583,7 +605,10 @@ def _script_reason(toks: list, i: int, cwd: Optional[str], _depth: int) -> Optio
     this text reaches the model and the log.
     """
     what = "runs a script written or changed in this session"
+    resolved = False                             # a script operand or code file was found and checked
     for cand, must_resolve in _script_candidates(toks, i):
+        if resolved and not must_resolve:
+            return None                          # the rest are the script's own arguments
         cand = _expand_home(cand) if cand else cand
         if not cand or "$" in cand or "`" in cand:
             continue
@@ -614,7 +639,10 @@ def _script_reason(toks: list, i: int, cwd: Optional[str], _depth: int) -> Optio
             if not stat.S_ISREG(before.st_mode):
                 return f"{what} that changed while it was being checked"
             if not tracked and (time.time() - before.st_mtime) >= RECENT_SCRIPT_SECONDS:
-                return None                      # the script is this file, and nobody here wrote it
+                if not must_resolve:
+                    return None                  # the script is this file, and nobody here wrote it
+                resolved = True
+                continue                         # an operand or code file nobody here wrote; check the next
             if _depth >= SHELL_MAX_DEPTH:
                 return f"{what} that is nested too deeply to check"
             if before.st_size > SCRIPT_MAX_BYTES:
@@ -642,7 +670,11 @@ def _script_reason(toks: list, i: int, cwd: Optional[str], _depth: int) -> Optio
         inner = (check_command(text, cwd, _depth + 1) if shell else None) or check_code(text)
         if not inner:
             inner = any(names_secret_file(tok, cwd) for tok in set(re.findall(r"[\w./~-]+", text)))
-        return f"{what} whose contents would be blocked" if inner else None
+        if inner:
+            return f"{what} whose contents would be blocked"
+        if not must_resolve:
+            return None
+        resolved = True
     return None
 
 
