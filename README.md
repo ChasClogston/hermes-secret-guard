@@ -683,6 +683,21 @@ Secret Guard reduces exposure. It is not a sandbox and it does not certify anyth
   `doctor` reports the change. `hermes secret doctor` also reads each profile's `config.yaml` with
   Hermes's bundled `hermes_yaml.safe_load` (flagged by the same check), because Hermes does not ship
   PyYAML.
+- **The gate models bash; when it cannot, it refuses.** Since audit run 2 (2026-12-06) it reads
+  brace ranges with steps, `$'...'` and `$"..."` the way bash does, skips `{`, `!`, `if`/`then`/`do`
+  and the like before the program, reads bundled short options (`sudo -nu`), and re-checks later
+  words when the program is one it does not know (an unlisted wrapper). An unterminated `$'...'` or
+  an unreadable brace range is refused rather than guessed. Code that builds a guard path from
+  concatenated pieces (`'secret' + '_guard'`) is still not seen by the pattern rules.
+- **Guard state and code are protected by location, not by a seal.** The agent cannot write, move or
+  delete Secret Guard's state folder, its installed code folder or a folder that holds them, change
+  keys or scope through `hermes secret add/remove/recover/import`, change keychain items with
+  `security`, or disable the plugin through `hermes plugins`/`hermes config`. Names and values seen
+  earlier in a running process stay guarded if the registry later shrinks. There is still no
+  digest of the plugin or the registry kept where the agent cannot write; that needs a Keychain
+  anchor written only by the CLI, which is not built yet.
+- **`MEDIA:` attachment lines** naming a secret-shaped file are refused in tool arguments and removed
+  from replies. Whether Hermes core turns such a line into an upload is decided outside this plugin.
 
 ## Tests
 
