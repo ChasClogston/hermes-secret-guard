@@ -687,17 +687,29 @@ Secret Guard reduces exposure. It is not a sandbox and it does not certify anyth
   brace ranges with steps, `$'...'` and `$"..."` the way bash does, skips `{`, `!`, `if`/`then`/`do`
   and the like before the program, reads bundled short options (`sudo -nu`), and re-checks later
   words when the program is one it does not know (an unlisted wrapper). An unterminated `$'...'` or
-  an unreadable brace range is refused rather than guessed. Code that builds a guard path from
-  concatenated pieces (`'secret' + '_guard'`) is still not seen by the pattern rules.
+  an unreadable brace range is refused rather than guessed. Since audit run 3 it also removes line
+  continuations, treats `#` comments as comments, expands globs inside brace lists, counts words
+  that expand to nothing (`printenv {,}`, `env $UNSET`) as absent, refuses `${!...}`, `env -S` escapes
+  and abbreviated long options it cannot read, and refuses a trailing backslash. The program rules
+  (keys, plugins, keychain, dialogs, guard code) also apply to commands launched through `xargs`,
+  `find -exec`, an unknown wrapper, a command-string option, and literal strings inline code passes
+  to `os.system`, `subprocess`, `execSync` or backticks. Code that builds a guard path or a command
+  from concatenated pieces (`'secret' + '_guard'`, `'en' + 'v'`) is still not seen by the pattern
+  rules; output redaction is the control there.
 - **Guard state and code are protected by location, not by a seal.** The agent cannot write, move or
-  delete Secret Guard's state folder, its installed code folder or a folder that holds them, change
+  delete Secret Guard's state folder, its installed code folder or a folder that holds them (also
+  through a glob, or a git command that rewrites the work tree it runs in), change
   keys or scope through `hermes secret add/remove/recover/import`, change keychain items with
   `security`, or disable the plugin through `hermes plugins`/`hermes config`. Names and values seen
-  earlier in a running process stay guarded if the registry later shrinks. There is still no
+  earlier in a running process stay guarded if the registry later shrinks or an entry's fingerprint
+  changes under it. There is still no
   digest of the plugin or the registry kept where the agent cannot write; that needs a Keychain
   anchor written only by the CLI, which is not built yet.
 - **`MEDIA:` attachment lines** naming a secret-shaped file are refused in tool arguments and removed
-  from replies. Whether Hermes core turns such a line into an upload is decided outside this plugin.
+  from replies, in any case and whether the path is bare, quoted, backticked, bracketed or holds
+  spaces. Whether Hermes core turns such a line into an upload is decided outside this plugin.
+- **Percent-encoding** is recognised one or two layers deep, whichever characters each layer
+  encoded; three or more layers are not.
 
 ## Tests
 
