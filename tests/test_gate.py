@@ -1312,5 +1312,99 @@ class SessionFolderLookup(unittest.TestCase):
         self.assertFalse(os.path.exists(guard.UNKNOWN_FOLDER))
 
 
+class AuditRun1Wrappers(Fixture):
+    """Audit run 1 (2026-12-06), finding guard.py:_check_tokens:wrapper-skip-prog-shift: a wrapper
+    or a wrapper's option in front of a blocked read made the gate check the wrapper instead."""
+
+    def setUp(self):
+        guard._written.clear()
+
+    def test_wrapped_reads_blocked(self):
+        self.run_rows([(c, T(c), "blocked") for c in (
+            "nice grep -r DRILL .", "nice -n 10 grep -r DRILL .", "timeout 5 grep -r DRILL .",
+            "timeout -s KILL 5 grep -r DRILL .", "gtimeout 5 rg DRILL", "env -i grep -r DRILL .",
+            "env -u HOME grep -r DRILL .", "sudo -n cat .e*", "sudo -u root grep -r DRILL .",
+            "nohup -- grep -r DRILL .", "nice cat .e*", "stdbuf -o0 grep -r DRILL .",
+            "caffeinate -i tar cf - .", "time -p grep -r DRILL .", "nice sh -c 'grep -r DRILL .'",
+            "nice echo $DRILL_FAKE_KEY", "timeout 5 printenv OPENAI_API_KEY", "nice printenv",
+            "nice security find-generic-password -s svc -w", "env -S 'cat .env'",
+            "env --split-string='grep -r DRILL .'", "watch 'grep -r DRILL .'", "env FOO=1 nice cat .e*")])
+
+    def test_env_dumps_blocked(self):
+        self.run_rows([(c, T(c), "blocked") for c in (
+            "env", "env FOO=1", "env -0", "env -u NOPE", "env -i", "sudo env", "nice env FOO=1")])
+
+    def test_ordinary_wrapped_commands_allowed(self):
+        self.run_rows([(c, T(c), "allowed") for c in (
+            "nice ls", "timeout 5 echo hi", "env FOO=1 ls", "sudo -n ls", "nohup -- sleep 1",
+            "nice -n 10 python3 -c 'print(1)'", "time ls", "env FOO=1 python3 -c 'print(1)'",
+            "watch 'ls -la'", "command -v git")])
+
+    def test_wrapped_session_script_rechecked(self):
+        path = os.path.join(self.w, "scratch", "wrapped.sh")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        self.assertIsNone(guard.on_pre_tool_call("write_file", {"path": path, "content": "x"}))
+        with open(path, "w") as fh:
+            fh.write('#!/usr/bin/env bash\nf=sub/prod; rev "$f.env"\n')
+        rel = os.path.relpath(path, self.w)
+        self.run_rows([(c, T(c), "blocked") for c in (
+            f"nice bash {rel}", f"timeout 5 bash {rel}", f"env -i bash {rel}", f"sudo -n bash {rel}")])
+
+
+class AuditRun1GuardState(unittest.TestCase):
+    """Audit run 1 (2026-12-06), finding secret_guard/registry.json-agent-writable-guard-state: the
+    agent could rewrite the registry and settings that decide what is protected."""
+
+    def setUp(self):
+        self.root = os.path.realpath(tempfile.mkdtemp(prefix="sg-root-"))
+        self.state = os.path.join(self.root, "secret_guard")
+        os.makedirs(self.state)
+        for name in ("registry.json", "settings.json"):
+            with open(os.path.join(self.state, name), "w") as fh:
+                fh.write("{}")
+        self.roots = mock.patch.object(guard, "_hermes_roots", return_value=[self.root])
+        self.roots.start()
+        self.reg = mock.patch.object(guard.registry, "load", return_value=GUARDED)
+        self.reg.start()
+
+    def tearDown(self):
+        self.roots.stop(); self.reg.stop(); shutil.rmtree(self.root, ignore_errors=True)
+
+    def verdict(self, tool, args):
+        return "blocked" if guard.check_tool_args(tool, args, self.root) else "allowed"
+
+    def test_writes_and_reads_of_guard_state_blocked(self):
+        reg, st = os.path.join(self.state, "registry.json"), os.path.join(self.state, "settings.json")
+        rows = [
+            ("write_file registry", ("write_file", {"path": reg, "content": "{}"})),
+            ("write_file settings", ("write_file", {"path": st, "content": '{"keychain": "/x"}'})),
+            ("patch registry", ("patch", {"path": reg, "patch": "x"})),
+            ("relative path", ("write_file", {"path": "secret_guard/registry.json", "content": "{}"})),
+            ("redirect", T(f"printf '{{}}' > {reg}")),
+            ("rm folder", T(f"rm -rf {self.state}")),
+            ("mv", T(f"mv {reg} /tmp/x")),
+            ("cat", T(f"cat {reg}")),
+            ("python -c", T(f"python3 -c \"open('{reg}','w').write('{{}}')\"")),
+            ("execute_code", ("execute_code", {"code": f"open('{reg}','w').write('{{}}')"})),
+        ]
+        bad = [l for l, (tool, args) in rows if self.verdict(tool, args) != "blocked"]
+        self.assertEqual(bad, [])
+
+    def test_other_files_under_root_allowed(self):
+        self.assertEqual(self.verdict("write_file", {"path": os.path.join(self.root, "notes.txt"), "content": "x"}), "allowed")
+        self.assertEqual(self.verdict("write_file", {"path": os.path.join(self.root, "guard_notes.txt"), "content": "x"}), "allowed")
+
+
+class AuditRun1GuardedNamesFailClosed(unittest.TestCase):
+    """Audit run 1: an unreadable registry used to turn the guarded-variable print rules off."""
+
+    def test_unreadable_registry_blocks_env_prints(self):
+        with mock.patch.object(guard.registry, "load", side_effect=ValueError("corrupt")):
+            self.assertTrue(guard.check_command("printenv SOME_API_KEY"))
+            self.assertTrue(guard.check_command("echo $SOME_TOKEN"))
+            self.assertTrue(guard.check_code("import os\nprint(os.environ['ANY_SECRET'])"))
+            self.assertIsNone(guard.check_command("echo hello"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

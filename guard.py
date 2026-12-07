@@ -703,6 +703,27 @@ def _abs(token: str, cwd: Optional[str]) -> str:
     return os.path.realpath(t)
 
 
+GUARD_STATE_DIR = "secret_guard"      # <root>/secret_guard: registry.json, settings.json, locks
+
+
+def is_guard_state(token: str, cwd: Optional[str] = None) -> bool:
+    """True for Secret Guard's own state folder under any Hermes root, or anything inside it.
+
+    Audit run 1 (2026-12-06): registry.json and settings.json matched no name pattern, so the agent
+    could rewrite them with an ordinary write and silently turn off redaction and the print rules
+    for a key, in every profile. They decide what is protected, so they are protected like .env.
+    """
+    stripped = token.strip("\"'")
+    if not stripped or "://" in stripped:
+        return False
+    full = _abs(stripped, cwd)
+    for r in _hermes_roots():
+        d = os.path.join(r, GUARD_STATE_DIR)
+        if full == d or full.startswith(d + os.sep):
+            return True
+    return False
+
+
 def is_secret_path(token: str, cwd: Optional[str] = None, literal: bool = False) -> bool:
     """`literal` means the token is known to be a path (it follows a `--` terminator), so a
     leading dash does not make it an option. A dash inside a path (dir/-prod.env) never does."""
@@ -710,6 +731,8 @@ def is_secret_path(token: str, cwd: Optional[str] = None, literal: bool = False)
     name = os.path.basename(stripped.rstrip("/")).lower()
     if not name or (stripped.startswith("-") and not literal):
         return False
+    if is_guard_state(stripped, cwd):
+        return True
     if name.endswith(SAFE_EXTENSIONS):
         return False
     if any(fnmatch.fnmatch(name, p) for p in SECRET_PATTERNS):
@@ -725,6 +748,8 @@ def names_secret_file(token: str, cwd: Optional[str], literal: bool = False) -> 
     and for the word-like patterns only when that file exists in the folder being used."""
     if not is_secret_path(token, cwd, literal):
         return False
+    if is_guard_state(token, cwd):
+        return True                              # by location, whatever the file is called
     name = os.path.basename(token.strip("\"'").rstrip("/")).lower()
     if any(fnmatch.fnmatch(name, p) for p in SECRET_PATTERNS if p not in WORD_PATTERNS):
         return True
@@ -921,11 +946,24 @@ def expand_glob(pattern: str, cwd: Optional[str]) -> list:
     return results
 
 
+class _AnyName(frozenset):
+    """Stands in for the guarded-name set when the registry cannot be read: every environment-style
+    name counts as guarded, so the print rules fail closed like the output transforms do."""
+    def __contains__(self, name) -> bool:
+        return isinstance(name, str) and bool(_ENV_NAME_RE.fullmatch(name))
+
+
+_ENV_NAME_RE = re.compile(r"[A-Z][A-Z0-9_]*")
+_ANY_NAME = _AnyName()
+
+
 def _guarded_names() -> frozenset:
+    # Audit run 1 (2026-12-06): this used to return an empty set on a registry error, which turned
+    # the printenv/echo/print(os.environ[...]) rules off while scrub() withheld output. Fail closed.
     try:
         return frozenset(registry.load().get("secrets", {}))
     except Exception:
-        return frozenset()
+        return _ANY_NAME
 
 
 def _folder_tokens(args: list, cwd: Optional[str]) -> list:
@@ -1235,17 +1273,87 @@ def _cd_args(toks: list) -> Optional[tuple]:
     return None
 
 
+# Wrappers that run another program, with the options that take a value (consumed with it) and the
+# number of plain operands before the program (timeout DURATION). Audit run 1 (2026-12-06): the old
+# loop knew six words and no options, so `nice grep -r`, `timeout 5 bash x.sh`, `env -i cat .e*`,
+# `sudo -n ...` and `nohup -- ...` checked the wrapper instead of the program, and every rule keyed
+# on the program was skipped. `env FOO=1` and `env -0` dumped the environment.
+_WRAPPERS = {
+    "sudo": ({"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T", "--user", "--group",
+              "--close-from", "--chdir", "--host", "--prompt", "--role", "--type", "--other-user",
+              "--command-timeout"}, 0),
+    "doas": ({"-u", "-C"}, 0),
+    "env": ({"-u", "-C", "-S", "-P", "--unset", "--chdir", "--split-string"}, 0),
+    "command": (set(), 0), "builtin": (set(), 0), "exec": ({"-a"}, 0), "nohup": (set(), 0),
+    "time": ({"-f", "-o", "--format", "--output"}, 0),
+    "nice": ({"-n", "--adjustment"}, 0), "ionice": ({"-c", "-n", "-p", "--class", "--classdata"}, 0),
+    "timeout": ({"-s", "-k", "--signal", "--kill-after"}, 1),
+    "gtimeout": ({"-s", "-k", "--signal", "--kill-after"}, 1),
+    "stdbuf": ({"-i", "-o", "-e", "--input", "--output", "--error"}, 0),
+    "caffeinate": ({"-t", "-w"}, 0), "arch": (set(), 0), "xcrun": ({"--sdk", "--toolchain"}, 0),
+    "setsid": (set(), 0), "chrt": (set(), 1), "taskset": (set(), 1), "unbuffer": (set(), 0),
+    "watch": ({"-n", "-d", "--interval", "--differences"}, 0), "chpst": (set(), 0),
+}
+_SPLIT_STRING_OPTS = ("-S", "--split-string")
+_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _resolve_program(toks: list) -> tuple:
+    """(index of the program that runs, env_only, command strings to check separately).
+
+    env_only is True for `env` followed only by its options and assignments, which prints the
+    environment. A value given to `env -S`, or a program token holding spaces (`watch 'cat x'`), is
+    a command line of its own and is returned to be checked as one.
+    """
+    i, saw_env, payloads = 0, False, []
+    while i < len(toks):
+        t = toks[i]
+        if _ASSIGN_RE.match(t):
+            i += 1
+            continue
+        w = os.path.basename(t)
+        if w not in _WRAPPERS:
+            break
+        takes, positional = _WRAPPERS[w]
+        saw_env = saw_env or w == "env"
+        i += 1
+        while i < len(toks) and toks[i].startswith("-") and toks[i] != "-":
+            opt = toks[i]
+            i += 1
+            if opt == "--":
+                break
+            key, eq, val = opt.partition("=")
+            if w == "env" and key in _SPLIT_STRING_OPTS:
+                if eq:
+                    payloads.append(val)
+                elif i < len(toks):
+                    payloads.append(toks[i])
+                    i += 1
+                continue
+            if w == "env" and opt.startswith("-S") and not opt.startswith("--"):
+                payloads.append(opt[2:])         # -S'cmd' written as one word
+                continue
+            if not eq and key in takes:
+                i += 1                           # the option's value
+        i += positional                          # timeout DURATION, chrt PRIORITY, taskset MASK
+    if i < len(toks) and re.search(r"\s", toks[i]):
+        payloads.append(toks[i])                 # a whole command passed as one word
+    env_only = saw_env and i >= len(toks) and not payloads
+    return i, env_only, payloads
+
+
 def _check_tokens(toks: list, cwd: Optional[str], guarded: frozenset, _depth: int) -> Optional[str]:
     """One simple command, checked as if run in `cwd`."""
-    # skip leading VAR=value assignments and wrappers
-    i = 0
-    # a wrapper counts only when something follows it: a bare `env` is an environment dump
-    while i + 1 < len(toks) and (re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[i]) or toks[i] in ("sudo", "env", "command", "exec", "nohup", "time")):
-        i += 1
-    if i >= len(toks):
-        return None
-    prog = os.path.basename(toks[i])
-    args = toks[i + 1:]
+    # skip leading VAR=value assignments and wrappers, with their options, to the program that runs
+    i, env_only, payloads = _resolve_program(toks)
+    if env_only:
+        return "dumps the whole environment, which holds live keys"
+    for payload in payloads:                     # env -S 'cmd', watch 'cmd': a command given as one string
+        if _depth >= SHELL_MAX_DEPTH:
+            return "nests shell commands too deeply to check"
+        reason = check_command(payload, cwd, _depth + 1) or check_code(payload)
+        if reason:
+            return reason
     # 00. any argument that names a secret-shaped file, whatever the program: `rev prod.env`,
     # `tr a b < prod.env`, `mv prod.env x.txt`, `F=prod.env`, `dd if=prod.env`
     after_terminator = False
@@ -1257,6 +1365,10 @@ def _check_tokens(toks: list, cwd: Optional[str], guarded: frozenset, _depth: in
         for cand in ([bare, bare.rsplit("=", 1)[1]] if "=" in bare else [bare]):
             if cand and "://" not in cand and names_secret_file(cand, cwd, literal=after_terminator):
                 return f"names a secret-shaped file ({os.path.basename(cand)})"
+    if i >= len(toks):
+        return None                              # assignments and wrappers only, nothing runs
+    prog = os.path.basename(toks[i])
+    args = toks[i + 1:]
     # 0. a shell given its command as a string: check that string as a command too
     payloads = []
     if prog in SHELLS:
@@ -1376,10 +1488,13 @@ def check_code(code: str) -> Optional[str]:
         return "asks the keychain to print a secret value"
     if _ENV_DUMP_RE.search(code):
         return "prints the whole environment, which holds live keys"
-    for name in _guarded_names():
-        if re.search(r"(?:print|log|write)\s*\([^)\n]*(?:environ|getenv|process\.env)[^)\n]*\b"
-                     + re.escape(name) + r"\b", code):
-            return f"prints a guarded variable ({name})"
+    guarded = _guarded_names()
+    names = [r"[A-Z][A-Z0-9_]*"] if guarded is _ANY_NAME else [re.escape(n) for n in guarded]
+    for name in names:
+        m = re.search(r"(?:print|log|write)\s*\([^)\n]*(?:environ|getenv|process\.env)[^)\n]*\b("
+                      + name + r")\b", code)
+        if m:
+            return f"prints a guarded variable ({m.group(1)})"
     for tok in re.findall(r"[\w./~-]+", code):
         if ("/" in tok or tok.startswith(".")) and is_secret_path(tok):
             return f"code references a secret-shaped file ({os.path.basename(tok)})"
