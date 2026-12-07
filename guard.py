@@ -86,7 +86,7 @@ def remember_entered(env: str, value: str) -> bool:
     return env in _load_values() and core_covers(value)
 
 
-_KNOWN_VALUES: dict[str, str] = {}
+_KNOWN_VALUES: dict[str, dict[str, str]] = {}   # profile scope -> env -> value
 _KNOWN_NAMES: set = set()
 
 
@@ -95,14 +95,19 @@ def _load_values() -> dict[str, str]:
     multiplex gateway the active profile can change between turns. Values seen earlier in this
     process stay redacted even if their registry entry disappears (audit run 2: deleting or
     emptying registry.json used to turn redaction off silently)."""
-    values: dict[str, str] = dict(_KNOWN_VALUES)
-    for env, e in registry.load().get("secrets", {}).items():
+    values: dict[str, str] = {}
+    current = registry.load().get("secrets", {})
+    known = _KNOWN_VALUES.setdefault(_scope(), {})
+    for env, v in known.items():
+        if env not in current:
+            values[env] = v                      # entry vanished: keep redacting what we saw
+    for env, e in current.items():
         for v in (_get_secret(env), _entered.get(_scope(), {}).get(env)):
             if v and len(v) >= 8 and keychain.fingerprint(v) == e.get("fingerprint"):
                 values[env] = v
                 break
-    if len(_KNOWN_VALUES) < 512:
-        _KNOWN_VALUES.update(values)
+    if len(known) < 512:
+        known.update({k: v for k, v in values.items() if k in current})
     return values
 
 
@@ -772,26 +777,28 @@ def _guard_full(token: str, cwd: Optional[str]) -> Optional[str]:
 
 
 def is_guard_state(token: str, cwd: Optional[str] = None) -> bool:
-    """True for Secret Guard's own state or code folders, or anything inside them.
+    """True for Secret Guard's own state folder under any Hermes root, or anything inside it.
 
     Audit run 1 (2026-12-06): registry.json and settings.json matched no name pattern, so the agent
     could rewrite them with an ordinary write. Audit run 2: $HOME/${HOME} spellings and case
-    differences (macOS volumes ignore case) were not resolved, and the plugin's own code
-    (guard.py is a .py, exempt by extension) and folder could be rewritten, removing the guard at
-    the next load. All of them decide what is protected, so they are protected like .env.
+    differences (macOS volumes ignore case) were not resolved. The state decides what is
+    protected, so it is protected like .env, for reads and writes.
     """
     full = _guard_full(token, cwd)
     if full is None:
         return False
-    dirs = _guard_dirs()
-    state = [d for d in dirs if d.endswith(os.sep + GUARD_STATE_DIR)]
-    if any(full == d or full.startswith(d + os.sep) for d in state):
-        return True                              # state: by location, existing or not
-    # code folders: a bare word only counts when it is a real file there, so ordinary words in a
-    # command run from inside the plugin folder (`echo hello`) are not taken for its files
-    if not ("/" in token or os.path.lexists(_abs(_expand_home(token.strip("\"'")), cwd))):
+    return any(full == d or full.startswith(d + os.sep) for d in _guard_dirs() if d.endswith(os.sep + GUARD_STATE_DIR))
+
+
+def is_guard_code(token: str, cwd: Optional[str] = None) -> bool:
+    """True for Secret Guard's installed code (plugins/secret-guard under any Hermes root, and the
+    folder this code was loaded from). Audit run 2: guard.py is a .py, exempt by extension, so the
+    agent could rewrite the guard and switch it off at the next load. Reading the code exposes
+    nothing, so only writes, moves and deletes are refused (callers decide which operations)."""
+    full = _guard_full(token, cwd)
+    if full is None:
         return False
-    return any(full == d or full.startswith(d + os.sep) for d in dirs)
+    return any(full == d or full.startswith(d + os.sep) for d in _guard_dirs() if not d.endswith(os.sep + GUARD_STATE_DIR))
 
 
 def names_guard_ancestor(token: str, cwd: Optional[str] = None) -> bool:
@@ -1689,6 +1696,16 @@ def _check_tokens(toks: list, cwd: Optional[str], guarded: frozenset, _depth: in
     reason = _script_reason(toks, i, cwd, _depth)
     if reason:
         return reason
+    # audit run 2: writing into Secret Guard's code (redirection, in-place edits, copies over it)
+    targets = [t.lstrip(">&|0123456789") for t in toks if t.startswith(">") or re.match(r"^\d*>", t)]
+    targets += [toks[k + 1] for k, t in enumerate(toks[:-1]) if re.fullmatch(r"\d*>>?|>\||&>>?", t)]
+    if prog in _STATE_MUTATORS or prog in ("tee", "dd", "sed", "perl", "ruby", "awk", "gawk", "ex", "vi", "vim",
+                                           "nano", "patch", "git", "touch", "open"):
+        targets += bargs
+    for t in targets:
+        for w in _brace_words(t.split("=", 1)[1] if t.startswith("of=") else t):
+            if w and not w.startswith("-") and is_guard_code(w, cwd):
+                return "changes Secret Guard's own code"
     # audit run 2: moving, deleting or overwriting a folder that holds guard state or code
     if prog in _STATE_MUTATORS or (prog == "find" and any(a in ("-delete", "-exec", "-execdir", "-ok") for a in bargs)):
         for a in bargs:
@@ -1973,6 +1990,12 @@ def check_tool_args(tool_name: str, args: dict, cwd: Optional[str] = None) -> Op
     """`cwd` is the agent's working folder: None means the process folder (direct callers and
     tests); the hook passes the session's folder, or UNKNOWN_FOLDER when it has none."""
     _budget_var.set(_Budget())                   # one work budget for this whole tool call
+    if tool_name in WRITE_TOOLS and isinstance(args, dict):
+        for k in PATH_KEYS:
+            v = args.get(k)
+            for t in (v if isinstance(v, (list, tuple)) else [v]):
+                if isinstance(t, str) and is_guard_code(t, cwd):
+                    return "changes Secret Guard's own code"
     try:
         return _walk(args, "", cwd, 0, {"nodes": 0, "text": 0}) or _check_folder_search(tool_name, args, cwd)
     except (_TooBig, RecursionError):

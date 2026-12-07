@@ -16,6 +16,11 @@ os.environ["HERMES_HOME"] = TMP            # before any Hermes import
 KC = os.path.join(TMP, "test.keychain-db")
 subprocess.run(["/usr/bin/security", "create-keychain", "-p", "throwaway", KC], check=True)
 subprocess.run(["/usr/bin/security", "set-keychain-settings", KC], check=True)
+# Declare the throwaway keychain the way the end-to-end canary does. Since audit run 2 the source
+# serves items only from the login keychains or the keychain named in settings.json.
+os.makedirs(os.path.join(ROOT, "secret_guard"), exist_ok=True)
+with open(os.path.join(ROOT, "secret_guard", "settings.json"), "w") as _fh:
+    _fh.write('{"keychain": "%s"}' % KC)
 
 # Load the plugin by path: Hermes installs it as "secret-guard", which is not an importable name.
 import importlib.util
