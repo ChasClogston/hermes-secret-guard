@@ -798,6 +798,10 @@ def is_guard_code(token: str, cwd: Optional[str] = None) -> bool:
     full = _guard_full(token, cwd)
     if full is None:
         return False
+    # a bare word counts only when it is a real file there, so ordinary words in a command run
+    # from inside the plugin folder (`git status`) are not taken for its files
+    if "/" not in token and not os.path.lexists(_abs(_expand_home(token.strip("\"'")), cwd)):
+        return False
     return any(full == d or full.startswith(d + os.sep) for d in _guard_dirs() if not d.endswith(os.sep + GUARD_STATE_DIR))
 
 
