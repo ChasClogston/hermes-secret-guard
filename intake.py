@@ -38,7 +38,14 @@ def _plan(env: str, service: str, account: str, kc: Optional[str], scope_arg: Op
         if entry and (entry["service"], entry.get("keychain")) != (service, kc):
             raise IntakeError(f"{env} is registered to {entry['service']}; remove it first to move it. "
                               "Nothing was changed.")
-        return "add", scope_arg or (entry or {}).get("scope") or registry.default_scope(env)
+        # Audit run 1 (2026-12-06), finding intake.py:_plan:add-path-scope-override-on-orphaned-entry:
+        # re-adding a registered key whose keychain item is gone took the caller's scope over the
+        # registered one, so secret_request could widen a default-only key to every profile with a
+        # dialog that showed neither. The registered scope stands, as on the replace path.
+        if entry and scope_arg and scope_arg != entry["scope"]:
+            raise IntakeError(f"{env} is registered with scope {entry['scope']}; to change scope, remove it and add "
+                              "it again. Nothing was changed.")
+        return "add", (entry or {}).get("scope") or scope_arg or registry.default_scope(env)
     if not entry or (entry["service"], entry["account"], entry.get("keychain")) != (service, account, kc):
         raise IntakeError(f"a keychain item named {service} already exists but is not registered to {env}. "
                           "If it is yours, register it first with `hermes secret import <helper script>`, or "

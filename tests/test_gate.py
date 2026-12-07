@@ -6,7 +6,7 @@ keychain, no network. Synthetic files and one synthetic value in a temporary fol
 Each row states the expected result. Rows marked KNOWN LIMIT document what layer 1 cannot see;
 layer 2 (value redaction) is the control there.
 """
-import base64, importlib.util, json, os, shutil, subprocess, sys, tempfile, types, unittest, urllib.parse
+import base64, importlib.util, json, os, re, shutil, subprocess, sys, tempfile, types, unittest, urllib.parse
 from unittest import mock
 
 _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -1404,6 +1404,82 @@ class AuditRun1GuardedNamesFailClosed(unittest.TestCase):
             self.assertTrue(guard.check_command("echo $SOME_TOKEN"))
             self.assertTrue(guard.check_code("import os\nprint(os.environ['ANY_SECRET'])"))
             self.assertIsNone(guard.check_command("echo hello"))
+
+
+class AuditRun1LowFindings(Fixture):
+    """Audit run 1 (2026-12-06), low findings: brace expansion and $'...' quoting, bare
+    declare/typeset, partial percent-encoding."""
+
+    def test_brace_and_ansi_c_names_blocked(self):
+        self.run_rows([(c, T(c), "blocked") for c in (
+            "cd sub && cat prod.{env,}", "cd sub && cat {prod.env,}", "cd sub && cat $'prod.\\x65nv'",
+            "cat aws/cred{entials,}", "cd sub && rev prod.{env,txt}", "cat sub/prod.{e..e}nv",
+            "cd sub && cat $'prod.\\145nv'")])
+
+    def test_brace_ordinary_allowed(self):
+        self.run_rows([(c, T(c), "allowed") for c in (
+            "cat notes.{txt,md}", "echo {a,b,c}", "cp notes.txt{,.bak}", "echo ${HOME}", "echo $'hello\\n'")])
+
+    def test_brace_bomb_refused(self):
+        self.assertEqual(self.verdict(*T("cat " + "{a,b}" * 12)), "blocked")
+
+    def test_declare_family_dumps_blocked(self):
+        self.run_rows([(c, T(c), "blocked") for c in (
+            "declare", "typeset", "declare --", "declare -r", "readonly", "local", "typeset -i")])
+        self.run_rows([(c, T(c), "allowed") for c in (
+            "declare -f", "declare -F", "typeset -f", "declare X=1", "declare -i N=3", "export FOO=bar")])
+
+    def test_partial_percent_encoding_redacted(self):
+        value = "Dm9yQ/zx+TestOnly1234567890abcdefGHIJKLm"
+        with mock.patch.object(guard, "_load_values", return_value={"DUMMY_SECRET": value}):
+            for text in (urllib.parse.quote(value), urllib.parse.quote(value, safe="/+"),
+                         re.sub(r"%[0-9A-F]{2}", lambda m: m.group(0).lower(), urllib.parse.quote(value)), urllib.parse.quote(value, safe="=")):
+                for hook, kw in ((guard.on_transform_tool_result, "result"), (guard.on_transform_terminal_output, "output"),
+                                 (guard.on_transform_llm_output, "response_text")):
+                    out = hook(**{kw: "GET /v1/objects/" + text + " HTTP/1.1"})
+                    self.assertTrue(out is not None and text not in out and "redacted" in out, (hook.__name__, text))
+            self.assertIsNone(guard.on_transform_tool_result(result="GET /v1/objects/unrelated%2Fpath HTTP/1.1"))
+
+
+class AuditRun1IntakeScope(unittest.TestCase):
+    """Audit run 1 (2026-12-06), finding intake.py:_plan:add-path-scope-override-on-orphaned-entry."""
+
+    def setUp(self):
+        from secret_guard_gate import intake, keychain, registry, dialog
+        self.intake, self.kc, self.registry = intake, keychain, registry
+        self.home = os.path.realpath(tempfile.mkdtemp(prefix="sg-intake-"))
+        self.fake = {}
+        fake = self.fake
+        def write_value(s, a, v, keychain=None, replace=False):
+            c = keychain_mod.validate_value(v); fake[(s, a)] = c
+            return {"fingerprint": keychain_mod.fingerprint(c), "length": len(c), "replaced": replace}
+        keychain_mod = keychain
+        self.patches = [
+            mock.patch.dict(os.environ, {"HERMES_HOME": self.home, "USER": "dummyuser"}),
+            mock.patch.object(keychain, "exists", lambda s, a, k=None: (s, a) in fake),
+            mock.patch.object(keychain, "stored_fingerprint", lambda s, a, k=None: (
+                (keychain_mod.fingerprint(fake[(s, a)]), len(fake[(s, a)])) if (s, a) in fake else None)),
+            mock.patch.object(keychain, "write_value", write_value),
+            mock.patch.object(keychain, "clear_staging", lambda *a, **k: "absent"),
+            mock.patch.object(dialog, "ask_value", lambda label, timeout_s=300: "dummy-value-0000000000001"),
+            mock.patch.object(dialog, "ask_replace", lambda env: True),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def test_orphaned_entry_keeps_registered_scope(self):
+        env = "INTERNAL_ADMIN_TOKEN"
+        self.intake.intake(env, scope="default-only")
+        self.fake.clear()                                       # keychain item gone, registry entry kept
+        with self.assertRaises(self.intake.IntakeError):
+            self.intake.intake(env, scope="all")
+        self.assertEqual(self.registry.load()["secrets"][env]["scope"], "default-only")
+        self.assertEqual(self.intake.intake(env)["scope"], "default-only")   # plain re-add still works
 
 
 if __name__ == "__main__":

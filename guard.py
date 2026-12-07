@@ -171,6 +171,37 @@ def encoded_forms(value: str) -> tuple[str, ...]:
     return result
 
 
+_percent_cache: dict[str, Optional["re.Pattern[str]"]] = {}
+
+
+def _percent_pattern(value: str) -> Optional["re.Pattern[str]"]:
+    """Any percent-encoding of `value`, whichever reserved characters the encoder left literal.
+
+    Audit run 1 (2026-12-06), finding guard.py:encoded_forms:percent-partial-encoding: only
+    quote(safe="") and quote_plus were matched, so urllib.parse.quote's default (safe="/") passed a
+    value holding '/' and '+' unredacted. Each character that quote() would encode matches either
+    itself or its %XX form in either case (and '+' for a space). None when nothing would be encoded.
+    """
+    if value in _percent_cache:
+        return _percent_cache[value]
+    parts, any_enc = [], False
+    for ch in value:
+        enc = urllib.parse.quote(ch, safe="")
+        if enc == ch:
+            parts.append(re.escape(ch))
+            continue
+        any_enc = True
+        alts = [re.escape(ch), "(?i:" + re.escape(enc) + ")"]
+        if ch == " ":
+            alts.append(r"\+")
+        parts.append("(?:" + "|".join(alts) + ")")
+    pat = re.compile("".join(parts)) if any_enc else None
+    if len(_percent_cache) > 512:
+        _percent_cache.clear()
+    _percent_cache[value] = pat
+    return pat
+
+
 def _spaced(form: str) -> "re.Pattern[str]":
     return re.compile(r"\s*".join(re.escape(c) for c in form))
 
@@ -199,6 +230,11 @@ def scrub(text: str) -> tuple[str, int]:
                 text, n = _spaced(form).subn(label, text)
                 hits += n
                 compact = None
+        pat = _percent_pattern(v)
+        if pat is not None and "%" in text:
+            text, n = pat.subn(label, text)
+            hits += n
+            compact = None
     return text, hits
 
 # ---------------------------------------------------------------- layer 1: path gate
@@ -1182,7 +1218,62 @@ def _split_commands(command: str) -> list[str]:
     return [r[0] for r in _split_records(command)]
 
 
+# Audit run 1 (2026-12-06), finding guard.py:_tokens:no-brace-or-ansi-c-expansion: bash and zsh
+# expand brace lists and decode $'...' before running a command; shlex does neither, so
+# `cat prod.{env,}` and `cat $'prod.\x65nv'` hid the file name. $'...' is decoded here; brace lists
+# are expanded into candidate words wherever a word is tested as a file name (_brace_words).
+_ANSI_C_RE = re.compile(r"\$'((?:[^'\\]|\\.)*)'")
+_BRACE_RE = re.compile(r"(?<!\$)\{([^{}]*)\}")
+MAX_BRACE_WORDS = 256
+
+
+def _decode_ansi_c(seg: str) -> str:
+    def dec(m: "re.Match[str]") -> str:
+        body = m.group(1).replace("\\'", "'")
+        try:
+            text = body.encode("latin-1", "backslashreplace").decode("unicode_escape")
+        except (UnicodeDecodeError, ValueError):
+            text = body
+        return shlex.quote(text)
+    return _ANSI_C_RE.sub(dec, seg) if "$'" in seg else seg
+
+
+def _brace_words(tok: str) -> list:
+    """Every word bash's brace expansion makes from `tok` ({a,b} and {x..y}), at most
+    MAX_BRACE_WORDS; past that the command is refused as too large to check. A token with no brace
+    list gives itself. Over-expanding a quoted brace (literal in bash) can only block more."""
+    if "{" not in tok:
+        return [tok]
+    out, todo = [], [tok]
+    while todo:
+        w = todo.pop()
+        m = next((m for m in _BRACE_RE.finditer(w) if "," in m.group(1) or ".." in m.group(1)), None)
+        if not m:
+            out.append(w)
+        else:
+            body = m.group(1)
+            if "," in body:
+                parts = body.split(",")
+            else:
+                a, _, b = body.partition("..")
+                if re.fullmatch(r"-?\d+", a) and re.fullmatch(r"-?\d+", b) and abs(int(b) - int(a)) < MAX_BRACE_WORDS:
+                    step = 1 if int(b) >= int(a) else -1
+                    parts = [str(n) for n in range(int(a), int(b) + step, step)]
+                elif len(a) == 1 and len(b) == 1:
+                    step = 1 if ord(b) >= ord(a) else -1
+                    parts = [chr(n) for n in range(ord(a), ord(b) + step, step)]
+                else:
+                    parts = [body]
+                    out.append(w)
+                    continue
+            todo.extend(w[:m.start()] + p + w[m.end():] for p in parts)
+        if len(out) + len(todo) > MAX_BRACE_WORDS:
+            raise _ScanTooBig
+    return out
+
+
 def _tokens(seg: str) -> list:
+    seg = _decode_ansi_c(seg)
     try:
         return shlex.split(seg, posix=True)
     except ValueError:
@@ -1361,10 +1452,10 @@ def _check_tokens(toks: list, cwd: Optional[str], guarded: frozenset, _depth: in
         if t == "--":
             after_terminator = True
             continue
-        bare = t.lstrip("<>")
-        for cand in ([bare, bare.rsplit("=", 1)[1]] if "=" in bare else [bare]):
-            if cand and "://" not in cand and names_secret_file(cand, cwd, literal=after_terminator):
-                return f"names a secret-shaped file ({os.path.basename(cand)})"
+        for bare in _brace_words(t.lstrip("<>")):
+            for cand in ([bare, bare.rsplit("=", 1)[1]] if "=" in bare else [bare]):
+                if cand and "://" not in cand and names_secret_file(cand, cwd, literal=after_terminator):
+                    return f"names a secret-shaped file ({os.path.basename(cand)})"
     if i >= len(toks):
         return None                              # assignments and wrappers only, nothing runs
     prog = os.path.basename(toks[i])
@@ -1410,9 +1501,14 @@ def _check_tokens(toks: list, cwd: Optional[str], guarded: frozenset, _depth: in
         return "dumps the whole environment, which holds live keys"
     if prog == "set" and not args:
         return "dumps every shell variable, which holds live keys"
-    if prog in ("export", "declare", "typeset") and not [a for a in args if not a.startswith("-")] \
-            and (prog == "export" or any("p" in a or "x" in a for a in args)):
-        return "dumps exported shell variables, which hold live keys"
+    # Audit run 1 (2026-12-06), finding guard.py:_check_tokens:bare-declare-typeset-env-dump: bare
+    # `declare`/`typeset` (and `declare --`) print every variable with its value. Only a listing of
+    # functions (-f/-F) is harmless.
+    if prog in ("export", "declare", "typeset", "local", "readonly") \
+            and not [a for a in args if not a.startswith(("-", "+")) or a == "-"]:
+        opts = [a for a in args if a != "--"]
+        if prog == "export" or not opts or not all(a.lstrip("-+") and set(a.lstrip("-+")) <= set("fF") for a in opts):
+            return "dumps exported shell variables, which hold live keys"
     if prog == "printenv":
         for a in args:
             if a in guarded:
@@ -1452,10 +1548,11 @@ def _check_tokens(toks: list, cwd: Optional[str], guarded: frozenset, _depth: in
                 for m in expand_glob(a, cwd):
                     if is_secret_path(m, cwd):
                         return f"glob matches a secret-shaped file ({os.path.basename(m)})"
-            if after_terminator and is_secret_path(a, cwd, literal=True):
-                return f"reads a secret-shaped file ({os.path.basename(a)})"
-            if is_secret_path(a, cwd):
-                return f"reads a secret-shaped file ({os.path.basename(a.strip(QUOTES))})"
+            for word in _brace_words(a):
+                if after_terminator and is_secret_path(word, cwd, literal=True):
+                    return f"reads a secret-shaped file ({os.path.basename(word)})"
+                if is_secret_path(word, cwd):
+                    return f"reads a secret-shaped file ({os.path.basename(word.strip(QUOTES))})"
             # inline code (python -c, perl -e, node -e) naming a secret file
             for inner in re.findall(r"[\w./~-]+", a) if len(a) > 40 or " " in a else ():
                 if is_secret_path(inner, cwd):
