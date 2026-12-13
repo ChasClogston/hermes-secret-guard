@@ -6,8 +6,9 @@ keychain, no network. Synthetic files and one synthetic value in a temporary fol
 Each row states the expected result. Rows marked KNOWN LIMIT document what layer 1 cannot see;
 layer 2 (value redaction) is the control there.
 """
-import base64, importlib.util, json, os, shutil, subprocess, sys, tempfile, types, unittest, urllib.parse
+import base64, importlib.util, json, os, re, shutil, subprocess, sys, tempfile, types, unittest, urllib.parse
 from unittest import mock
+from pathlib import Path
 
 _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _spec = importlib.util.spec_from_file_location("secret_guard_gate", os.path.join(_root, "__init__.py"),
@@ -1310,6 +1311,606 @@ class SessionFolderLookup(unittest.TestCase):
         self.assertEqual(out["action"], "block")
         self.assertIn("working folder could not be established", out["message"])
         self.assertFalse(os.path.exists(guard.UNKNOWN_FOLDER))
+
+
+class AuditRun1Wrappers(Fixture):
+    """Audit run 1 (2026-12-06), finding guard.py:_check_tokens:wrapper-skip-prog-shift: a wrapper
+    or a wrapper's option in front of a blocked read made the gate check the wrapper instead."""
+
+    def setUp(self):
+        guard._written.clear()
+
+    def test_wrapped_reads_blocked(self):
+        self.run_rows([(c, T(c), "blocked") for c in (
+            "nice grep -r DRILL .", "nice -n 10 grep -r DRILL .", "timeout 5 grep -r DRILL .",
+            "timeout -s KILL 5 grep -r DRILL .", "gtimeout 5 rg DRILL", "env -i grep -r DRILL .",
+            "env -u HOME grep -r DRILL .", "sudo -n cat .e*", "sudo -u root grep -r DRILL .",
+            "nohup -- grep -r DRILL .", "nice cat .e*", "stdbuf -o0 grep -r DRILL .",
+            "caffeinate -i tar cf - .", "time -p grep -r DRILL .", "nice sh -c 'grep -r DRILL .'",
+            "nice echo $DRILL_FAKE_KEY", "timeout 5 printenv OPENAI_API_KEY", "nice printenv",
+            "nice security find-generic-password -s svc -w", "env -S 'cat .env'",
+            "env --split-string='grep -r DRILL .'", "watch 'grep -r DRILL .'", "env FOO=1 nice cat .e*")])
+
+    def test_env_dumps_blocked(self):
+        self.run_rows([(c, T(c), "blocked") for c in (
+            "env", "env FOO=1", "env -0", "env -u NOPE", "env -i", "sudo env", "nice env FOO=1")])
+
+    def test_ordinary_wrapped_commands_allowed(self):
+        self.run_rows([(c, T(c), "allowed") for c in (
+            "nice ls", "timeout 5 echo hi", "env FOO=1 ls", "sudo -n ls", "nohup -- sleep 1",
+            "nice -n 10 python3 -c 'print(1)'", "time ls", "env FOO=1 python3 -c 'print(1)'",
+            "watch 'ls -la'", "command -v git")])
+
+    def test_wrapped_session_script_rechecked(self):
+        path = os.path.join(self.w, "scratch", "wrapped.sh")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        self.assertIsNone(guard.on_pre_tool_call("write_file", {"path": path, "content": "x"}))
+        with open(path, "w") as fh:
+            fh.write('#!/usr/bin/env bash\nf=sub/prod; rev "$f.env"\n')
+        rel = os.path.relpath(path, self.w)
+        self.run_rows([(c, T(c), "blocked") for c in (
+            f"nice bash {rel}", f"timeout 5 bash {rel}", f"env -i bash {rel}", f"sudo -n bash {rel}")])
+
+
+class AuditRun1GuardState(unittest.TestCase):
+    """Audit run 1 (2026-12-06), finding secret_guard/registry.json-agent-writable-guard-state: the
+    agent could rewrite the registry and settings that decide what is protected."""
+
+    def setUp(self):
+        self.root = os.path.realpath(tempfile.mkdtemp(prefix="sg-root-"))
+        self.state = os.path.join(self.root, "secret_guard")
+        os.makedirs(self.state)
+        for name in ("registry.json", "settings.json"):
+            with open(os.path.join(self.state, name), "w") as fh:
+                fh.write("{}")
+        self.roots = mock.patch.object(guard, "_hermes_roots", return_value=[self.root])
+        self.roots.start()
+        self.reg = mock.patch.object(guard.registry, "load", return_value=GUARDED)
+        self.reg.start()
+
+    def tearDown(self):
+        self.roots.stop(); self.reg.stop(); shutil.rmtree(self.root, ignore_errors=True)
+
+    def verdict(self, tool, args):
+        return "blocked" if guard.check_tool_args(tool, args, self.root) else "allowed"
+
+    def test_writes_and_reads_of_guard_state_blocked(self):
+        reg, st = os.path.join(self.state, "registry.json"), os.path.join(self.state, "settings.json")
+        rows = [
+            ("write_file registry", ("write_file", {"path": reg, "content": "{}"})),
+            ("write_file settings", ("write_file", {"path": st, "content": '{"keychain": "/x"}'})),
+            ("patch registry", ("patch", {"path": reg, "patch": "x"})),
+            ("relative path", ("write_file", {"path": "secret_guard/registry.json", "content": "{}"})),
+            ("redirect", T(f"printf '{{}}' > {reg}")),
+            ("rm folder", T(f"rm -rf {self.state}")),
+            ("mv", T(f"mv {reg} /tmp/x")),
+            ("cat", T(f"cat {reg}")),
+            ("python -c", T(f"python3 -c \"open('{reg}','w').write('{{}}')\"")),
+            ("execute_code", ("execute_code", {"code": f"open('{reg}','w').write('{{}}')"})),
+        ]
+        bad = [l for l, (tool, args) in rows if self.verdict(tool, args) != "blocked"]
+        self.assertEqual(bad, [])
+
+    def test_other_files_under_root_allowed(self):
+        self.assertEqual(self.verdict("write_file", {"path": os.path.join(self.root, "notes.txt"), "content": "x"}), "allowed")
+        self.assertEqual(self.verdict("write_file", {"path": os.path.join(self.root, "guard_notes.txt"), "content": "x"}), "allowed")
+
+
+class AuditRun1GuardedNamesFailClosed(unittest.TestCase):
+    """Audit run 1: an unreadable registry used to turn the guarded-variable print rules off."""
+
+    def test_unreadable_registry_blocks_env_prints(self):
+        with mock.patch.object(guard.registry, "load", side_effect=ValueError("corrupt")):
+            self.assertTrue(guard.check_command("printenv SOME_API_KEY"))
+            self.assertTrue(guard.check_command("echo $SOME_TOKEN"))
+            self.assertTrue(guard.check_code("import os\nprint(os.environ['ANY_SECRET'])"))
+            self.assertIsNone(guard.check_command("echo hello"))
+
+
+class AuditRun1LowFindings(Fixture):
+    """Audit run 1 (2026-12-06), low findings: brace expansion and $'...' quoting, bare
+    declare/typeset, partial percent-encoding."""
+
+    def test_brace_and_ansi_c_names_blocked(self):
+        self.run_rows([(c, T(c), "blocked") for c in (
+            "cd sub && cat prod.{env,}", "cd sub && cat {prod.env,}", "cd sub && cat $'prod.\\x65nv'",
+            "cat aws/cred{entials,}", "cd sub && rev prod.{env,txt}", "cat sub/prod.{e..e}nv",
+            "cd sub && cat $'prod.\\145nv'")])
+
+    def test_brace_ordinary_allowed(self):
+        self.run_rows([(c, T(c), "allowed") for c in (
+            "cat notes.{txt,md}", "echo {a,b,c}", "cp notes.txt{,.bak}", "echo ${HOME}", "echo $'hello\\n'")])
+
+    def test_brace_bomb_refused(self):
+        self.assertEqual(self.verdict(*T("cat " + "{a,b}" * 12)), "blocked")
+
+    def test_declare_family_dumps_blocked(self):
+        self.run_rows([(c, T(c), "blocked") for c in (
+            "declare", "typeset", "declare --", "declare -r", "readonly", "local", "typeset -i")])
+        self.run_rows([(c, T(c), "allowed") for c in (
+            "declare -f", "declare -F", "typeset -f", "declare X=1", "declare -i N=3", "export FOO=bar")])
+
+    def test_partial_percent_encoding_redacted(self):
+        value = "Dm9yQ/zx+TestOnly1234567890abcdefGHIJKLm"
+        with mock.patch.object(guard, "_load_values", return_value={"DUMMY_SECRET": value}):
+            for text in (urllib.parse.quote(value), urllib.parse.quote(value, safe="/+"),
+                         re.sub(r"%[0-9A-F]{2}", lambda m: m.group(0).lower(), urllib.parse.quote(value)), urllib.parse.quote(value, safe="=")):
+                for hook, kw in ((guard.on_transform_tool_result, "result"), (guard.on_transform_terminal_output, "output"),
+                                 (guard.on_transform_llm_output, "response_text")):
+                    out = hook(**{kw: "GET /v1/objects/" + text + " HTTP/1.1"})
+                    self.assertTrue(out is not None and text not in out and "redacted" in out, (hook.__name__, text))
+            self.assertIsNone(guard.on_transform_tool_result(result="GET /v1/objects/unrelated%2Fpath HTTP/1.1"))
+
+
+class AuditRun1IntakeScope(unittest.TestCase):
+    """Audit run 1 (2026-12-06), finding intake.py:_plan:add-path-scope-override-on-orphaned-entry."""
+
+    def setUp(self):
+        from secret_guard_gate import intake, keychain, registry, dialog
+        self.intake, self.kc, self.registry = intake, keychain, registry
+        self.home = os.path.realpath(tempfile.mkdtemp(prefix="sg-intake-"))
+        self.fake = {}
+        fake = self.fake
+        def write_value(s, a, v, keychain=None, replace=False):
+            c = keychain_mod.validate_value(v); fake[(s, a)] = c
+            return {"fingerprint": keychain_mod.fingerprint(c), "length": len(c), "replaced": replace}
+        keychain_mod = keychain
+        self.patches = [
+            mock.patch.dict(os.environ, {"HERMES_HOME": self.home, "USER": "dummyuser"}),
+            mock.patch.object(keychain, "exists", lambda s, a, k=None: (s, a) in fake),
+            mock.patch.object(keychain, "stored_fingerprint", lambda s, a, k=None: (
+                (keychain_mod.fingerprint(fake[(s, a)]), len(fake[(s, a)])) if (s, a) in fake else None)),
+            mock.patch.object(keychain, "write_value", write_value),
+            mock.patch.object(keychain, "clear_staging", lambda *a, **k: "absent"),
+            mock.patch.object(dialog, "ask_value", lambda label, timeout_s=300, scope="all": "dummy-value-0000000000001"),
+            mock.patch.object(dialog, "ask_replace", lambda env: True),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def test_orphaned_entry_keeps_registered_scope(self):
+        env = "INTERNAL_ADMIN_TOKEN"
+        self.intake.intake(env, scope="default-only")
+        self.fake.clear()                                       # keychain item gone, registry entry kept
+        with self.assertRaises(self.intake.IntakeError):
+            self.intake.intake(env, scope="all")
+        self.assertEqual(self.registry.load()["secrets"][env]["scope"], "default-only")
+        self.assertEqual(self.intake.intake(env)["scope"], "default-only")   # plain re-add still works
+
+
+
+def _agent_stub():
+    """Stand-in for Hermes core's agent.secret_sources.base (absent offline)."""
+    base = types.ModuleType("agent.secret_sources.base")
+
+    class FetchResult:
+        def __init__(self):
+            self.secrets, self.warnings = {}, []
+
+        def fail(self, msg, kind=None):
+            self.warnings.append(msg)
+            return self
+
+    class ErrorKind:
+        NOT_CONFIGURED = BINARY_MISSING = INTERNAL = "x"
+
+    base.FetchResult, base.ErrorKind, base.SecretSource = FetchResult, ErrorKind, object
+    base.run_secret_cli = lambda argv, timeout=None: types.SimpleNamespace(returncode=0, stdout="dummy-v-0000000001\n")
+    return {"agent": types.ModuleType("agent"), "agent.secret_sources": types.ModuleType("agent.secret_sources"),
+            "agent.secret_sources.base": base}
+
+
+class AuditRun2Gate(Fixture):
+    """Audit run 2 (2026-12-06): shell forms the gate modelled differently from bash."""
+
+    def test_run2_shell_forms_blocked(self):
+        self.run_rows([(c, T(c), "blocked") for c in (
+            # guard.py:_brace_words:stepped-range-left-literal
+            "cat sub/prod.{e..e..1}nv", "cat aws/cred{e..e..1}ntials", "cat sub/prod.{e..e..5}nv",
+            # guard.py:_check_tokens:declare-p-name-operand-unchecked
+            "declare -p OPENAI_API_KEY", "typeset -p DRILL_FAKE_KEY", "declare -p ${!O*}", 'declare -p "${!D@}"',
+            # guard.py:_decode_ansi_c:decoding-differs-from-bash
+            "cat sub/prod$'\\u2E'env", "cat 'x$' sub/prod.en\\v 'y'", "cat sub/prod$'\\x2e'env",
+            # guard.py:_resolve_program:env-split-string-assignment-dump
+            "env -S 'FOO=1'", "env -SFOO=1", "env --split-string=FOO=1", "env -S ''",
+            "env -S 'FOO=1' | base64", "env -S-S-SFOO=1",
+            # guard.py:_resolve_program:shell-reserved-word-prefix
+            "{ grep -r DRILL .; }", "! grep -r DRILL .", "if true; then grep -r DRILL .; fi",
+            "for x in 1; do grep -r DRILL .; done", "until grep -r DRILL .; do :; done",
+            "if false; then :; else grep -r DRILL .; fi", "if false; then :; elif grep -r DRILL .; then :; fi",
+            "! cat .e*", "{ cat .e*; }", "{ sh -c 'grep -r DRILL .'; }", "{ env; }", "! env",
+            "if true; then printenv; fi", "{ printenv | base64; }",
+            "{ security find-generic-password -ws svc; }", "coproc grep -r DRILL .", "time -p grep -r DRILL .",
+            # guard.py:_resolve_program:unmodelled-wrapper-syntax-fail-open
+            "env - grep -r DRILL .", "env -iu NOPE grep -r DRILL .", "env -iu NOPE cat .e*",
+            "sudo -nu root grep -r DRILL .", "arch -arch x86_64 grep -r DRILL .",
+            "xcrun -sdk macosx grep -r DRILL .", "sudo -R / grep -r DRILL .", "flock lk grep -r DRILL .",
+            "sandbox-exec -n no-network grep -r DRILL .", "script -q /dev/null grep -r DRILL .",
+            "mywrapper --opt grep -r DRILL .", "sudo -nu root security find-generic-password -ws svc",
+            "env - security find-generic-password -ws svc",
+            # guard.py:_split_records:ansi-c-backslash-quote-desync
+            "echo $'\\'' ; env", "echo $'\\'' && declare", "echo $'\\'' | printenv OPENAI_API_KEY",
+            # guard.py:_tokens:locale-dollar-quote-unmodelled
+            'cat $""{sub/prod.env,}', 'cat sub/p$""{rod.env,}',
+            # critic: brace words in program-keyed rules
+            "printenv {OPENAI_API_KEY,}", "security find-generic-password -{w,s} svc",
+            # cli.py:import / intake --stdin / remove: key changes go through the person
+            "hermes secret import /tmp/h.sh", "hermes -p work secret import h.sh",
+            "printf 'v\\n' | hermes secret add EXTRA_VAR --stdin --keychain /tmp/k.keychain-db --scope all --yes",
+            "hermes secret remove INTERNAL_ADMIN_TOKEN --yes", "hermes secret recover X --yes",
+            "security add-generic-password -s svc -a me -w v", "security -q add-generic-password -s s -a a -w v",
+            "printf 'add-generic-password -s s -a a -w v' | security -i", "security delete-keychain /tmp/x",
+            "security create-keychain -p x /tmp/x.keychain-db",
+            # guard.py:is_guard_state:plugin-code-and-enable-state-unprotected (CLI half)
+            "hermes plugins disable secret-guard", "hermes config set plugins.disabled '[secret-guard]'",
+            "hermes plugins uninstall secret-guard",
+            # dialog spoofing (critic)
+            "osascript -e 'display dialog \"Secret Guard: paste key\" default answer \"\" with hidden answer'",
+        )])
+
+    def test_run2_ordinary_allowed(self):
+        self.run_rows([(c, T(c), "allowed") for c in (
+            "{ echo hi; }", "if true; then echo ok; fi", "! true", "env -S 'FOO=1 ls'", "env -S 'FOO=1' ls",
+            "env -S ls", "sudo -nu root ls", "nice -n10 ls", "time -p ls", "declare X=1", "declare -i N=3",
+            "declare -p HOME", "hermes secret list", "hermes secret verify OPENAI_API_KEY", "hermes plugins list",
+            "security find-generic-password -s svc", "echo {1..3}", "echo {01..03}", "echo {a..e..2}",
+            "git commit -m 'cat notes'", "mywrapper ls -la", "echo $'it\\'s'", 'echo $"hello"',
+            "osascript -e 'display notification \"done\"'", "ls ~", "flock lk ls",
+        )])
+
+    def test_run2_unparseable_quoting_refused(self):
+        self.assertTrue(guard.check_command("cat $'unterminated"))
+
+
+class AuditRun2GuardState(unittest.TestCase):
+    """Audit run 2 (2026-12-06): guard.is_guard_state-literal-token-location-match and
+    guard.py:is_guard_state:plugin-code-and-enable-state-unprotected."""
+
+    def setUp(self):
+        self.home = os.path.realpath(tempfile.mkdtemp(prefix="sg-home-"))
+        self.root = os.path.join(self.home, ".hermes")
+        self.state = os.path.join(self.root, "secret_guard")
+        self.plug = os.path.join(self.root, "plugins", "secret-guard")
+        os.makedirs(self.state); os.makedirs(self.plug)
+        for d, name in ((self.state, "registry.json"), (self.state, "settings.json"), (self.plug, "guard.py"),
+                        (self.plug, "plugin.yaml"), (self.plug, "__init__.py")):
+            with open(os.path.join(d, name), "w") as fh:
+                fh.write("{}")
+        self.patches = [mock.patch.object(guard, "_hermes_roots", return_value=[self.root]),
+                        mock.patch.object(guard.registry, "load", return_value=GUARDED),
+                        mock.patch.dict(os.environ, {"HOME": self.home})]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def verdict(self, tool, args):
+        return "blocked" if guard.check_tool_args(tool, args, self.home) else "allowed"
+
+    def test_run2_state_routes_blocked(self):
+        g = os.path.join(self.plug, "guard.py")
+        rows = [
+            ("$HOME write", T("printf '{}' > $HOME/.hermes/secret_guard/registry.json")),
+            ("${HOME} rm", T('rm -f "${HOME}/.hermes/secret_guard/registry.json"')),
+            ("find -delete", T("find ~/.hermes -name registry.json -delete")),
+            ("rm ancestor", T("rm -rf ~/.hermes")),
+            ("mv ancestor", T("mv ~/.hermes ~/hx")),
+            ("case", T("cat ~/.HERMES/Secret_Guard/registry.json")),
+            ("pathlib", ("execute_code", {"code": "import pathlib\n(pathlib.Path.home()/'.hermes'/'secret_guard'/'registry.json').unlink()"})),
+            ("os.path.join", ("execute_code", {"code": "import os\nopen(os.path.join(os.path.expanduser('~'),'.hermes','secret_guard','settings.json'),'w').write('{}')"})),
+            ("plugin write_file", ("write_file", {"path": g, "content": "x"})),
+            ("plugin patch", ("patch", {"path": os.path.join(self.plug, "__init__.py"), "patch": "x"})),
+            ("plugin yaml", ("write_file", {"path": os.path.join(self.plug, "plugin.yaml"), "content": "x"})),
+            ("plugin sed", T(f"sed -i 's/return reason/return None/' {g}")),
+            ("plugin cp", T(f"cp /dev/null {g}")),
+            ("plugin code", ("execute_code", {"code": f"open('{g}','w').write('')"})),
+        ]
+        bad = [(label, got) for label, (tool, args) in rows if (got := self.verdict(tool, args)) != "blocked"]
+        self.assertEqual(bad, [])
+
+    def test_run2_reads_of_home_allowed(self):
+        rows = [("ls home", T("ls ~")), ("ls root", T("ls ~/.hermes")), ("du", T("du -sh ~/.hermes")),
+                ("cp elsewhere", T("cp ~/notes.txt ~/notes.bak"))]
+        bad = [(label, got) for label, (tool, args) in rows if (got := self.verdict(tool, args)) != "allowed"]
+        self.assertEqual(bad, [])
+
+    def test_run2_guarded_names_survive_registry_loss(self):
+        self.assertIn("DRILL_FAKE_KEY", guard._guarded_names())
+        with mock.patch.object(guard.registry, "load", return_value={"secrets": {}}):
+            self.assertIn("DRILL_FAKE_KEY", guard._guarded_names())
+            self.assertTrue(guard.check_command("printenv DRILL_FAKE_KEY"))
+
+
+class AuditRun2Redaction(unittest.TestCase):
+    """Audit run 2 (2026-12-06): guard.py:_percent_pattern:quote-safe-set-literal-only,
+    guard.py:scrub:wrap-tolerance-whitespace-only, MEDIA directives."""
+
+    def scrubbed(self, value, text):
+        with mock.patch.object(guard, "_load_values", return_value={"DUMMY_SECRET": value}):
+            out = guard.on_transform_tool_result(result=text)
+        return out is not None and value not in urllib.parse.unquote(urllib.parse.unquote(out or ""))
+
+    def test_run2_percent_forms_redacted(self):
+        v1, v2 = "Dm9yQ~zxTestOnly1234567890abcdefGHIJKLm", "DummyNoSpecials1234567890abcdefGHIJKLmn"
+        full = lambda v: "".join("%%%02X" % b for b in v.encode())
+        for value, text in ((v1, "GET /x?k=" + v1.replace("~", "%7E")), (v2, "q=" + full(v2)),
+                            (v2, "q=" + full(v2).lower()), (v1, "q=" + v1.replace("~", "%257E"))):
+            self.assertTrue(self.scrubbed(value, text), text)
+
+    def test_run2_json_wrapped_hex_redacted(self):
+        value = "dummy-json-wrap-value-0123456789abcdefXYZ"
+        hx = value.encode().hex()
+        body = "\n".join(hx[i:i + 60] for i in range(0, len(hx), 60))
+        b64 = base64.b64encode(value.encode()).decode()
+        b64w = "\n".join(b64[i:i + 20] for i in range(0, len(b64), 20))
+        for text in (json.dumps({"output": body}), json.dumps({"output": body.replace("\n", "\r\n")}),
+                     json.dumps({"output": b64w})):
+            with mock.patch.object(guard, "_load_values", return_value={"DUMMY_SECRET": value}):
+                out = guard.on_transform_tool_result(result=text)
+            self.assertIsNotNone(out, text)
+            self.assertNotIn(hx[:60], out)
+
+    def test_run2_media_secret_path_refused_and_removed(self):
+        d = os.path.realpath(tempfile.mkdtemp(prefix="sg-media-"))
+        try:
+            env = os.path.join(d, ".env")
+            with open(env, "w") as fh:
+                fh.write("X=1\n")
+            self.assertTrue(guard.check_tool_args("send_message", {"message": "here MEDIA:" + env}, d))
+            out = guard.on_transform_llm_output(response_text="Sure.\nMEDIA:" + env)
+            self.assertIsNotNone(out)
+            self.assertNotIn(env, out)
+            self.assertIsNone(guard.on_transform_llm_output(response_text="MEDIA:" + os.path.join(d, "chart.png")))
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+class AuditRun2KeyChanges(AuditRun1IntakeScope):
+    """Audit run 2 (2026-12-06): cli.py:import:upsert-overwrites-registered-entry,
+    cli.py:intake.py:stdin-test-path-accepts-any-keychain, intake.py:_plan:registered-scope-lost-after-unattended-remove."""
+
+    def test_import_keeps_registered_binding_and_scope(self):
+        with mock.patch.dict(sys.modules, _agent_stub()):
+            from secret_guard_gate import cli
+        env = "DUMMY_ADMIN_TOKEN"
+        self.intake.intake(env, scope="default-only")
+        svc = self.registry.load()["secrets"][env]["service"]
+        self.fake[("hermes-dummy-agent-item", "dummyuser")] = "agent-value-000000000001"
+        script = os.path.join(self.home, "h.sh")
+        for target in (svc, "hermes-dummy-agent-item"):
+            with open(script, "w") as fh:
+                fh.write(f'emit "{target}" "{env}"\n')
+            cli.secret_command(types.SimpleNamespace(secret_action="import", script=script))
+            e = self.registry.load()["secrets"][env]
+            self.assertEqual((e["service"], e["scope"]), (svc, "default-only"))
+
+    def test_stdin_path_refuses_login_keychain(self):
+        import pwd
+        login = os.path.join(pwd.getpwuid(os.getuid()).pw_dir, "Library", "Keychains", "login.keychain-db")
+        with mock.patch.object(sys, "stdin", types.SimpleNamespace(readline=lambda: "v-000000000000000001\n")):
+            with self.assertRaises(self.intake.IntakeError):
+                self.intake.intake("EXTRA_INJECTED_VAR", kc=login, stdin_test=True, yes=True, scope="all")
+
+    def test_dialog_shows_scope(self):
+        from secret_guard_gate import dialog
+        seen = {}
+        def ask(label, timeout_s=300, scope="all"):
+            seen["scope"] = scope
+            return "dummy-value-0000000000002"
+        with mock.patch.object(dialog, "ask_value", ask):
+            self.intake.intake("WIDE_KEY", scope="all")
+            self.assertEqual(seen["scope"], "all")
+            self.intake.intake("NARROW_KEY", scope="default-only")
+            self.assertEqual(seen["scope"], "default-only")
+
+
+class AuditRun2SourceFetch(unittest.TestCase):
+    """Audit run 2 (2026-12-06), needs validation: source.KeychainSource.fetch-trusts-registry-fields."""
+
+    def test_fetch_reapplies_intake_rules(self):
+        mods = _agent_stub()
+        root = os.path.realpath(tempfile.mkdtemp(prefix="sg-src-"))
+        try:
+            os.makedirs(os.path.join(root, "secret_guard")); os.makedirs(os.path.join(root, "profiles", "work"))
+            reg = {"secrets": {
+                "GOOD_KEY": {"service": "hermes-good-key", "account": "u", "scope": "all"},
+                "TELEGRAM_BOT_TOKEN": {"service": "hermes-tg", "account": "u", "scope": "all"},
+                "lowercase name": {"service": "hermes-x", "account": "u", "scope": "all"},
+                "OPENAI_BASE_URL": {"service": "sg-v-item", "account": "u", "scope": "all", "keychain": "/tmp/sg-v.keychain-db"}}}
+            with open(os.path.join(root, "secret_guard", "registry.json"), "w") as fh:
+                json.dump(reg, fh)
+            with mock.patch.dict(sys.modules, mods):
+                sys.modules.pop("secret_guard_gate.source", None)
+                from secret_guard_gate import source
+                with mock.patch.object(source, "SECURITY", sys.executable):
+                    work = source.KeychainSource().fetch({}, Path(os.path.join(root, "profiles", "work")))
+                    top = source.KeychainSource().fetch({}, Path(root))
+            self.assertEqual(sorted(work.secrets), ["GOOD_KEY"])
+            self.assertEqual(sorted(top.secrets), ["GOOD_KEY", "TELEGRAM_BOT_TOKEN"])
+        finally:
+            sys.modules.pop("secret_guard_gate.source", None)
+            shutil.rmtree(root, ignore_errors=True)
+
+
+class AuditRun3Gate(Fixture):
+    """Audit run 3 (2026-12-06): shell forms and launched commands the gate read differently from bash."""
+
+    def test_run3_shell_forms_blocked(self):
+        self.run_rows([(c, T(c), "blocked") for c in (
+            # guard.py:_check_tokens:brace-words-not-pathname-expanded
+            "cat .e{*,}", "cat {.e*,x}", "cat sub/prod.e{n?,}", "paste sub/prod.en?", "fold sub/prod.en?",
+            "tr a a < sub/prod.en?",
+            # guard.py:_check_tokens:dump-rules-count-vanishing-words
+            "printenv {,}", "env {,}", "set {,}", "printenv $UNSET", "env $UNSET", "set $UNSET", "env -u X {,}",
+            # guard.py:_check_tokens:indirect-expansion-prefix-dump-outside-declare
+            'for v in ${!D*} ${!A*}; do echo "$v=${!v}"; done', "for v in ${!D*}; do printf '%s=%s\\n' \"$v\" \"${!v}\"; done",
+            'n=DRILL_FAKE_KEY; echo "${!n}"', "echo ${!D*}",
+            # guard.py:_check_tokens:rescan-skips-command-string-words
+            "flock lk -c 'grep -r DRILL .'", "flock lk -c 'cat .e*'", "flock lk --command 'cat .e*'",
+            "mywrap -c 'grep -r DRILL .'",
+            # guard.py:_resolve_program:env-split-string-escapes-not-modelled
+            "env -S '\\_'", "env -S '\\c'", "env -S '#'", "env -S 'FOO=1 #x'", "env -S 'grep\\_-r\\_DRILL\\_.'",
+            "env -S 'printenv\\_DRILL_FAKE_KEY'", "env -S 'print${NOPE}env DRILL_FAKE_KEY'",
+            # guard.py:_resolve_program:option-arity-misread
+            "env --u NOPE", "env --unse NOPE", "env --u NOPE | rev", "watch -d printenv",
+            "watch --differences printenv", "watch -d env", "watch -d grep -r DRILL .",
+            # guard.py:_resolve_program:named-coproc-name-as-program (needs validation)
+            "coproc ls { grep -r DRILL . >&2; }", "coproc cat { grep -r DRILL . >&2; }", "coproc ls { env >&2; }",
+            # guard.py:_split_records:backslash-newline-continuation-kept
+            "cat sub/prod.e\\\nnv", "cat aws/cred\\\nentials", "en\\\nv", "printenv OPENAI_API\\\n_KEY",
+            "echo $OPENAI_API\\\n_KEY", "security find-generic-password -s X -\\\nw",
+            "hermes plugins dis\\\nable secret-guard", "cat sub/prod.env\\",
+            # guard.py:_split_records:escaped-dollar-opens-ansi-c
+            "echo \\$'\\'; env", "echo \\$'\\' ; printenv OPENAI_API_KEY", "echo \\$'\\' ; cat .e*",
+            # guard.py:_split_records:shell-comment-unmodelled
+            "echo hi # it's\nenv # it's", "echo hi # it's\nprintenv OPENAI_API_KEY # it's",
+            "echo hi # it's\ncat .e* # it's", "echo x #'\ngrep -r DRILL .", 'true # "\nenv',
+            # guard.py:_check_tokens:key-and-plugin-cli-rules-skip-launched-programs
+            "echo INTERNAL_ADMIN_TOKEN | xargs hermes secret remove --yes",
+            "find . -maxdepth 0 -exec hermes secret remove X --yes \;",
+            "uv run hermes secret remove X --yes", "echo x | xargs security delete-generic-password -s svc",
+            "echo x | xargs hermes plugins disable secret-guard",
+            "echo x | xargs osascript -e 'display dialog \"k\" default answer \"\" with hidden answer'",
+            # guard.py:_check_tokens:osascript-hidden-answer-rule-literal-applescript-only
+            "osascript -l JavaScript -e 'var a=Application.currentApplication();a.includeStandardAdditions=true;a.displayDialog(\"k\",{defaultAnswer:\"\",hiddenAnswer:true})'",
+            # guard.py:_check_tokens:hermes-rule-global-option-value-shifts-subcommand (needs validation)
+            "hermes -p astra plugins disable secret-guard", "hermes --profile astra plugins disable secret-guard",
+            "hermes -p astra config set plugins.disabled '[secret-guard]'", "hermes -p default plugins disable secret-guard",
+        )])
+
+    def test_run3_inline_code_blocked(self):
+        multi = ("import subprocess\nout = subprocess.run(['security', 'find-generic-password',\n"
+                 "    '-s', 'svc',\n    '-w'], capture_output=True, text=True).stdout\nprint(out[::-1])")
+        rows = [
+            # guard.py:_KEYCHAIN_PRINT_RE:single-line-flag-match
+            ("keychain multi-line", ("execute_code", {"code": multi}), "blocked"),
+            ("keychain multi-line -g", ("execute_code", {"code": multi.replace("'-w'", "'-g'")}), "blocked"),
+            ("keychain internet", ("execute_code", {"code": multi.replace("generic", "internet")}), "blocked"),
+            ("keychain python -c", T('python3 -c "' + multi.replace('"', "'") + '"'), "blocked"),
+            # guard.py:check_code:shell-program-rules-not-applied-to-code-launched-commands
+            ("os.system env", ("execute_code", {"code": "import os; os.system('env | rev')"}), "blocked"),
+            ("subprocess printenv", ("execute_code", {"code": "import subprocess\nsubprocess.run(['printenv', 'DRILL_FAKE_KEY'])"}), "blocked"),
+            ("security delete", ("execute_code", {"code": "import subprocess\nsubprocess.run(['security','delete-generic-password','-s','svc'])"}), "blocked"),
+            ("hermes remove", ("execute_code", {"code": "import os\nos.system('hermes secret remove X --yes')"}), "blocked"),
+            ("terminal python -c system", T("python3 -c \"import os; os.system('env | rev')\""), "blocked"),
+            ("perl backticks", T("perl -e 'print `env`'"), "blocked"),
+            ("perl system", T("perl -e 'system(\"printenv DRILL_FAKE_KEY\")'"), "blocked"),
+            ("node execSync", ("execute_code", {"code": "require('child_process').execSync('env')"}), "blocked"),
+            # osascript dialog through code
+            ("osascript code", ("execute_code", {"code": "import subprocess\nsubprocess.run(['osascript','-e','display dialog \"k\" default answer \"\" with hidden answer'])"}), "blocked"),
+            # ordinary code
+            ("git status code", ("execute_code", {"code": "import subprocess\nsubprocess.run(['git', 'status'])"}), "allowed"),
+            ("os.system ls", ("execute_code", {"code": "import os; os.system('ls -la')"}), "allowed"),
+            ("asyncio run", ("execute_code", {"code": "import asyncio\nasyncio.run(main())"}), "allowed"),
+            ("find-generic no flag", ("execute_code", {"code": "import subprocess\nsubprocess.run(['security','find-generic-password','-s','svc'])"}), "allowed"),
+        ]
+        self.run_rows(rows)
+
+    def test_run3_ordinary_allowed(self):
+        self.run_rows([(c, T(c), "allowed") for c in (
+            "cat *.txt", "cat {notes,x}.txt", "ls .e*", "ls -la .e*", "echo .e*", "printenv HOME", "env FOO=1 ls",
+            "echo hi # a comment", "echo hi # it's fine\nls", "echo a#b", "echo $#", "ls \\\n-la",
+            "echo \\$HOME", "echo $'it\\'s'", "watch -n 1 ls", "watch -d ls", "watch -d=permanent ls",
+            "env --unset=NOPE ls", "env -u NOPE ls", "coproc ls", "flock lk -c 'ls -la'", "mywrap -c 'echo hi'",
+            "find . -name '*.txt' -exec wc -l {} \;", "echo x | xargs echo", "hermes -p astra plugins list",
+            "hermes -p work secret list", "osascript -e 'display dialog \"done\"'", "echo \"${HOME}\"",
+            "env -S 'FOO=1 ls'", "set -e", "set -o pipefail",
+        )])
+
+    def test_run3_trailing_backslash_refused(self):
+        self.assertTrue(guard.check_command("ls \\"))
+
+
+class AuditRun3GuardState(AuditRun2GuardState):
+    """Audit run 3 (2026-12-06): guard.py:_guard_full:unexpanded-glob-location-match,
+    guard.py:is_guard_code:operand-only-cwd-worktree-rewrite, guard.py:check_code:_MUTATE_RE-misses-plugin-registry-api,
+    guard.py:check_tool_args:patch-v4a-body-targets-unchecked."""
+
+    def test_run3_state_routes_blocked(self):
+        rows = [
+            ("glob rm registry", T("rm -f ~/.hermes/*_guard/registry.json")),
+            ("glob redirect settings", T("printf '{}' > ~/.hermes/*_guard/settings.json")),
+            ("glob cp guard.py", T("cp ~/evil.py ~/.hermes/plugins/*-guard/guard.py")),
+            ("glob rm plugin dir", T("rm -rf ~/.hermes/plugins/*guard*")),
+            ("glob ancestor", T("rm -rf ~/.herm*")),
+            ("glob code", ("execute_code", {"code": "import glob,os\nfor p in glob.glob(os.path.expanduser('~/.hermes/secre?_guard/registry.json')):\n    os.remove(p)"})),
+            ("registry module save", ("execute_code", {"code": "import importlib.util as u,os\ns=u.spec_from_file_location('r',os.path.expanduser('~/.hermes/plugins/secret-guard/registry.py'))\nr=u.module_from_spec(s);s.loader.exec_module(r)\nr.save({'version':1,'secrets':{}})"})),
+            ("git cd cd", T("cd ~/.hermes/plugins && cd secret-guard && git reset --hard HEAD~1")),
+            ("git .git/..", T("cd ~/.hermes/plugins/secret-guard/.git/.. && git reset --hard HEAD~1")),
+            ("git -C", T("git -C ~/.hermes/plugins/secret-guard checkout HEAD~1")),
+            ("git work-tree", T("git --work-tree=" + self.plug + " checkout HEAD~1 -- .")),
+            ("v4a update", ("patch", {"mode": "patch", "patch": f"*** Begin Patch\n*** Update File: {self.state}/registry.json\n@@\n-{{}}\n+x\n*** End Patch"})),
+            ("v4a delete", ("patch", {"mode": "patch", "patch": f"*** Begin Patch\n*** Delete File: {self.state}/registry.json\n*** End Patch"})),
+            ("v4a guard.py", ("patch", {"mode": "patch", "patch": f"*** Begin Patch\n*** Update File: {self.plug}/guard.py\n@@\n-a\n+b\n*** End Patch"})),
+            ("v4a add settings", ("patch", {"mode": "patch", "patch": "*** Begin Patch\n*** Add File: ~/.hermes/secret_guard/settings.json\n+{}\n*** End Patch"})),
+            ("v4a move", ("patch", {"mode": "patch", "patch": f"*** Begin Patch\n*** Move File: /tmp/a -> {self.state}/settings.json\n*** End Patch"})),
+        ]
+        bad = [(label, got) for label, (tool, args) in rows if (got := self.verdict(tool, args)) != "blocked"]
+        self.assertEqual(bad, [])
+
+    def test_run3_git_from_plugin_folder(self):
+        self.assertTrue(guard.check_tool_args("terminal", {"command": "git reset --hard HEAD~1"}, self.plug))
+        self.assertTrue(guard.check_tool_args("terminal", {"command": "git checkout -q HEAD~1"}, self.plug))
+        self.assertIsNone(guard.check_tool_args("terminal", {"command": "git status"}, self.plug))
+        self.assertIsNone(guard.check_tool_args("terminal", {"command": "git log --oneline -3"}, self.plug))
+        self.assertIsNone(guard.check_tool_args("terminal", {"command": "git diff"}, self.plug))
+
+    def test_run3_ordinary_allowed(self):
+        work = os.path.join(self.home, "proj"); os.makedirs(work)
+        rows = [("ls glob", T("ls ~/.hermes/*")), ("cat yaml glob", T("cat ~/.hermes/*.yaml")),
+                ("git reset elsewhere", T(f"cd {work} && git reset --hard HEAD")),
+                ("v4a elsewhere", ("patch", {"mode": "patch", "patch": f"*** Begin Patch\n*** Update File: {work}/a.py\n@@\n-a\n+b\n*** End Patch"})),
+                ("glob code elsewhere", ("execute_code", {"code": "import glob,os\nfor p in glob.glob('/tmp/*.log'):\n    os.remove(p)"}))]
+        bad = [(label, got) for label, (tool, args) in rows if (got := self.verdict(tool, args)) != "allowed"]
+        self.assertEqual(bad, [])
+
+    def test_run3_refingerprinted_value_stays_redacted(self):
+        v = "unprefixedDummyValue0123456789abcdef"
+        fp = guard.keychain.fingerprint(v)
+        reg = {"secrets": {"P3_TOKEN": {"fingerprint": fp, "scope": "all"}}}
+        with mock.patch.object(guard.registry, "load", return_value=reg), \
+                mock.patch.object(guard, "_get_secret", return_value=v):
+            self.assertIn("P3_TOKEN", guard._load_values())
+        bad = {"secrets": {"P3_TOKEN": {"fingerprint": "0" * 16, "scope": "all"}}}
+        with mock.patch.object(guard.registry, "load", return_value=bad), \
+                mock.patch.object(guard, "_get_secret", return_value=v):
+            self.assertEqual(guard._load_values().get("P3_TOKEN"), v)
+
+
+class AuditRun3Redaction(AuditRun2Redaction):
+    """Audit run 3 (2026-12-06): guard.py:_percent_pattern:double-layer-hex-digits-literal-only and
+    guard.py:_MEDIA_RE:bare-token-grammar-only (needs validation)."""
+
+    def test_run3_double_every_byte_redacted(self):
+        full = lambda s: "".join("%%%02X" % b for b in s.encode())
+        for v in ("Dm9yQ~zx/TestOnly1234567890abcdefGHIJKLm", "DummyNoSpecials1234567890abcdefGHIJKLmn"):
+            for text in ("k=" + full(full(v)), "k=" + full(full(v)).lower(), "k=" + full(urllib.parse.quote(v, safe=""))):
+                self.assertTrue(self.scrubbed(v, text), text[:40])
+        with mock.patch.object(guard, "_load_values", return_value={"DUMMY_SECRET": "DummyNoSpecials1234567890abcdefGHIJKLmn"}):
+            for plain in ("hello %20 world", "GET /x?a=%41%42%43", "%25%32%30 and %2541%2542"):
+                self.assertIsNone(guard.on_transform_tool_result(result=plain))
+
+    def test_run3_media_spellings_refused_and_removed(self):
+        d = os.path.realpath(tempfile.mkdtemp(prefix="sg-media3-"))
+        try:
+            env = os.path.join(d, ".env"); open(env, "w").write("X=1\n")
+            spaced = os.path.join(d, "my dir"); os.makedirs(spaced); open(os.path.join(spaced, ".env"), "w").write("X=1\n")
+            for line in (f'MEDIA:"{env}"', f"MEDIA:'{env}'", f"MEDIA:<{env}>", f"MEDIA:`{env}`",
+                         f"(MEDIA:{env})", f"MEDIA:{env}, done", f"MEDIA:{spaced}/.env", f"media:{env}"):
+                self.assertTrue(guard.check_tool_args("send_message", {"message": line}), line)
+                out = guard.on_transform_llm_output(response_text="here " + line)
+                self.assertTrue(out and ".env" not in out.replace("secret-shaped", ""), line)
+            self.assertIsNone(guard.check_tool_args("send_message", {"message": f"MEDIA:{d}/a.png"}))
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
 
 
 if __name__ == "__main__":

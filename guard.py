@@ -86,15 +86,32 @@ def remember_entered(env: str, value: str) -> bool:
     return env in _load_values() and core_covers(value)
 
 
+_KNOWN_VALUES: dict[str, dict[str, str]] = {}   # profile scope -> env -> value
+_KNOWN_NAMES: set = set()
+
+
 def _load_values() -> dict[str, str]:
     """env -> value for every registered secret this profile can resolve. Fresh each call: under a
-    multiplex gateway the active profile can change between turns."""
+    multiplex gateway the active profile can change between turns. Values seen earlier in this
+    process stay redacted even if their registry entry disappears (audit run 2: deleting or
+    emptying registry.json used to turn redaction off silently)."""
     values: dict[str, str] = {}
-    for env, e in registry.load().get("secrets", {}).items():
+    current = registry.load().get("secrets", {})
+    known = _KNOWN_VALUES.setdefault(_scope(), {})
+    for env, v in known.items():
+        e = current.get(env)
+        # entry vanished, or (audit run 3, finding guard.py:check_code:_MUTATE_RE-misses-plugin-registry-api)
+        # its fingerprint changed under us: keep redacting what we saw. Over-redaction after a real
+        # rotation is harmless; the old value simply stays masked until the process restarts.
+        if e is None or keychain.fingerprint(v) != e.get("fingerprint"):
+            values[env] = v
+    for env, e in current.items():
         for v in (_get_secret(env), _entered.get(_scope(), {}).get(env)):
             if v and len(v) >= 8 and keychain.fingerprint(v) == e.get("fingerprint"):
                 values[env] = v
                 break
+    if len(known) < 512:
+        known.update({k: v for k, v in values.items() if k in current})
     return values
 
 
@@ -171,8 +188,49 @@ def encoded_forms(value: str) -> tuple[str, ...]:
     return result
 
 
+_percent_cache: dict[str, Optional["re.Pattern[str]"]] = {}
+
+
+def _hexdig(c: str) -> str:
+    """One hex digit as a second encoding layer leaves it: literal (either case) or itself %XX."""
+    cases = sorted({c.upper(), c.lower()})
+    return "(?:[" + "".join(cases) + "]|" + "|".join("%%%02X" % ord(x) for x in cases) + ")"
+
+
+def _percent_pattern(value: str) -> "re.Pattern[str]":
+    """Any one- or two-layer percent-encoding of `value`: every character matches itself, its UTF-8
+    %XX form in either hex case, or %25 followed by the two hex digits, each literal or itself
+    percent-encoded, and '+' for a space.
+
+    Audit run 1: quote()'s default safe='/' passed values holding '/'. Audit run 2 (2026-12-06):
+    only characters Python's quote() encodes could appear as %XX, so '~' as %7E (Java, PHP, .NET)
+    and fully encoded copies passed. Audit run 3, finding
+    guard.py:_percent_pattern:double-layer-hex-digits-literal-only: a second layer that encodes every
+    byte (%25%37%45) passed. Three or more layers are not recognised.
+    """
+    if value in _percent_cache:
+        return _percent_cache[value]
+    parts = []
+    for ch in value:
+        hexes = ["%02X" % b for b in ch.encode("utf-8")]
+        one = "".join("(?i:%" + h + ")" for h in hexes)
+        two = "".join("(?i:%25)" + _hexdig(h[0]) + _hexdig(h[1]) for h in hexes)
+        alts = [re.escape(ch), one, two] + ([r"\+"] if ch == " " else [])
+        parts.append("(?:" + "|".join(alts) + ")")
+    pat = re.compile("".join(parts))
+    if len(_percent_cache) > 512:
+        _percent_cache.clear()
+    _percent_cache[value] = pat
+    return pat
+
+
+# A wrapped base64/hex body inside JSON-serialised text has backslash-n, not a newline, between
+# lines (audit run 2, guard.py:scrub:wrap-tolerance-whitespace-only).
+_WRAP_RE = re.compile(r"\s|\\[nrt]|\\u000[9aAdD]")
+
+
 def _spaced(form: str) -> "re.Pattern[str]":
-    return re.compile(r"\s*".join(re.escape(c) for c in form))
+    return re.compile(r"(?:\s|\\[nrt]|\\u000[9aAdD])*".join(re.escape(c) for c in form))
 
 
 def scrub(text: str) -> tuple[str, int]:
@@ -194,11 +252,16 @@ def scrub(text: str) -> tuple[str, int]:
             # base64 and xxd -p wrap long output. Always look again across line breaks: one result
             # can hold an unwrapped copy and a wrapped copy of the same encoding.
             if compact is None:
-                compact = _WS_RE.sub("", text)
+                compact = _WRAP_RE.sub("", text)
             if form in compact:
                 text, n = _spaced(form).subn(label, text)
                 hits += n
                 compact = None
+        pat = _percent_pattern(v)
+        if "%" in text:
+            text, n = pat.subn(label, text)
+            hits += n
+            compact = None
     return text, hits
 
 # ---------------------------------------------------------------- layer 1: path gate
@@ -290,14 +353,14 @@ _OPTIONAL_OPTS = {"grep": ("C", {"context", "color", "colour"}), "rg": ("", set(
 _SETTLED_OPTIONAL = {"color", "colour"}
 PLAIN_READERS = ("cat", "bat", "less", "more", "head", "tail", "nl", "tac", "strings", "xxd", "od",
                  "hexdump", "base64")
-_SUBST_READ_RE = re.compile(r"(?:^|[|;&\n(]\s*)(?:sudo\s+)?(?:" + "|".join(PLAIN_READERS)
+_SUBST_READ_RE = re.compile(r"(?:^|[|;&\n({!]\s*)(?:(?:sudo|env|nice|nohup|command|exec|time|timeout|stdbuf|xargs)\b[^|;&\n]*?\s)?(?:" + "|".join(PLAIN_READERS)
                             + r")\b[^|;&\n]*?(?:\$\(|`|<\()")
 _ENV_DUMP_RE = re.compile(r"(?:print|pprint|dumps|log|write)\s*\(\s*(?:dict\s*\(\s*)?"
                           r"(?:os\.environ|process\.env)\s*\)?\s*[,)]")
 _FILE_URL_RE = re.compile(r"file://[^\s\"'<>)]+")
 SEARCH_GLOB_KEYS = ("file_glob", "glob", "include")
 NAME_ONLY_TARGETS = frozenset({"files", "filenames", "names"})
-_KEYCHAIN_PRINT_RE = re.compile(r"find-(?:generic|internet)-password[^\n]*?(?:^|\s|['\",])-[a-zA-Z]*[wg]\b|dump-keychain")
+_KEYCHAIN_PRINT_RE = re.compile(r"find-(?:generic|internet)-password[^\n]*?(?:^|\s|['\",])-[a-zA-Z]*[wg][a-zA-Z]*\b|dump-keychain")
 
 # ---------------------------------------------------------------- scripts written, then run (1.4)
 # A blocked command can be put in a file and the file run instead. So a script is read and checked
@@ -321,6 +384,10 @@ SCRIPT_RUNNERS = SHELLS | {"source", ".", "perl", "ruby", "node", "php", "osascr
 _PYTHON_RE = re.compile(r"python(?:3(?:\.\d+)?)?$")
 _SCRIPT_SHEBANG_RE = re.compile(r"^#!.*\b(?:sh|bash|zsh|dash|ksh)\b")
 _PATCH_TARGET_RE = re.compile(r"^\*\*\*\s*(?:Update|Add)\s+File:\s*(.+)$|^\*\*\*\s*Move\s+File:\s*.+?->\s*(.+)$", re.M)
+# every file a V4A patch body touches, sources included (audit run 3, needs validation,
+# guard.py:check_tool_args:patch-v4a-body-targets-unchecked)
+_PATCH_ANY_TARGET_RE = re.compile(r"^\*\*\*\s*(?:Update|Add|Delete)\s+File:\s*(.+?)\s*$|"
+                                  r"^\*\*\*\s*Move\s+File:\s*(.+?)\s*->\s*(.+?)\s*$|^\*\*\*\s*Move\s+to:\s*(.+?)\s*$", re.M | re.I)
 _written: dict = {}                              # real path -> when a write tool named it
 _written_lock = threading.Lock()
 
@@ -703,6 +770,104 @@ def _abs(token: str, cwd: Optional[str]) -> str:
     return os.path.realpath(t)
 
 
+GUARD_STATE_DIR = "secret_guard"      # <root>/secret_guard: registry.json, settings.json, locks
+PLUGIN_DIR = os.path.join("plugins", "secret-guard")
+_OWN_DIR = os.path.dirname(os.path.realpath(os.path.abspath(__file__)))
+
+
+def _guard_dirs() -> list:
+    """Folders whose contents decide what Secret Guard protects: its state under every Hermes root,
+    its installed code under every Hermes root, and the folder this code was loaded from."""
+    dirs = [_OWN_DIR]
+    for r in _hermes_roots():
+        dirs += [os.path.join(r, GUARD_STATE_DIR), os.path.join(r, PLUGIN_DIR)]
+    return [os.path.normcase(d).lower() for d in dirs]
+
+
+def _guard_full(token: str, cwd: Optional[str]) -> Optional[str]:
+    stripped = _expand_home(token.strip("\"'"))
+    if not stripped or "://" in stripped:
+        return None
+    return os.path.normcase(_abs(stripped, cwd)).lower()
+
+
+def _guard_glob(token: str, cwd: Optional[str], want: str) -> bool:
+    """Audit run 3 (2026-12-06), finding guard.py:_guard_full:unexpanded-glob-location-match: a word
+    with glob characters (~/.hermes/*_guard/registry.json, plugins/*-guard/guard.py) was compared as
+    written, so bash or Python expanded it to the real file after the gate let it through. A pattern
+    counts when, compared folder by folder with fnmatch, it could name a guard folder or something
+    inside it ("inside"), or a folder that holds one ("ancestor"), whether or not it matches yet."""
+    full = _guard_full(token, cwd)
+    if full is None:
+        return False
+    pat = [p for p in full.split(os.sep) if p]
+    for d in _guard_dirs():
+        is_state = d.endswith(os.sep + GUARD_STATE_DIR)
+        if want == "state" and not is_state or want == "code" and is_state:
+            continue
+        parts = [p for p in d.split(os.sep) if p]
+        n = min(len(pat), len(parts))
+        if not all(fnmatch.fnmatchcase(parts[k], pat[k]) for k in range(n)):
+            continue
+        if len(pat) >= len(parts) and want in ("state", "code"):
+            return True                          # names the guard folder or something inside it
+        if len(pat) < len(parts) and want == "ancestor":
+            return True                          # names a folder that holds a guard folder
+    return False
+
+
+def is_guard_state(token: str, cwd: Optional[str] = None) -> bool:
+    """True for Secret Guard's own state folder under any Hermes root, or anything inside it.
+
+    Audit run 1 (2026-12-06): registry.json and settings.json matched no name pattern, so the agent
+    could rewrite them with an ordinary write. Audit run 2: $HOME/${HOME} spellings and case
+    differences (macOS volumes ignore case) were not resolved. The state decides what is
+    protected, so it is protected like .env, for reads and writes.
+    """
+    full = _guard_full(token, cwd)
+    if full is None:
+        return False
+    if _has_magic(token) and _guard_glob(token, cwd, "state"):
+        return True
+    return any(full == d or full.startswith(d + os.sep) for d in _guard_dirs() if d.endswith(os.sep + GUARD_STATE_DIR))
+
+
+def is_guard_code(token: str, cwd: Optional[str] = None) -> bool:
+    """True for Secret Guard's installed code (plugins/secret-guard under any Hermes root, and the
+    folder this code was loaded from). Audit run 2: guard.py is a .py, exempt by extension, so the
+    agent could rewrite the guard and switch it off at the next load. Reading the code exposes
+    nothing, so only writes, moves and deletes are refused (callers decide which operations)."""
+    full = _guard_full(token, cwd)
+    if full is None:
+        return False
+    if _has_magic(token) and _guard_glob(token, cwd, "code"):
+        return True
+    # a bare word counts only when it is a real file there, so ordinary words in a command run
+    # from inside the plugin folder (`git status`) are not taken for its files
+    if "/" not in token and not os.path.lexists(_abs(_expand_home(token.strip("\"'")), cwd)):
+        return False
+    return any(full == d or full.startswith(d + os.sep) for d in _guard_dirs() if not d.endswith(os.sep + GUARD_STATE_DIR))
+
+
+def names_guard_ancestor(token: str, cwd: Optional[str] = None) -> bool:
+    """True for a folder that holds a guard folder (~/.hermes, ~). Used only for programs that move,
+    delete or overwrite, so `ls ~/.hermes` still works (audit run 2: `rm -rf ~/.hermes`,
+    `mv ~/.hermes ~/hx`, `find ~/.hermes -name registry.json -delete` removed the registry)."""
+    if token.startswith("-"):
+        return False
+    full = _guard_full(token, cwd)
+    if full is None:
+        return False
+    if _has_magic(token) and _guard_glob(token, cwd, "ancestor"):
+        return True
+    full = full.rstrip(os.sep) + os.sep
+    return any(d.startswith(full) for d in _guard_dirs())
+
+
+_STATE_MUTATORS = frozenset({"rm", "rmdir", "mv", "unlink", "rsync", "cp", "ln", "tar", "unzip", "ditto",
+                             "truncate", "chmod", "chown", "chflags", "srm", "shred", "trash", "install"})
+
+
 def is_secret_path(token: str, cwd: Optional[str] = None, literal: bool = False) -> bool:
     """`literal` means the token is known to be a path (it follows a `--` terminator), so a
     leading dash does not make it an option. A dash inside a path (dir/-prod.env) never does."""
@@ -710,6 +875,8 @@ def is_secret_path(token: str, cwd: Optional[str] = None, literal: bool = False)
     name = os.path.basename(stripped.rstrip("/")).lower()
     if not name or (stripped.startswith("-") and not literal):
         return False
+    if is_guard_state(stripped, cwd):
+        return True
     if name.endswith(SAFE_EXTENSIONS):
         return False
     if any(fnmatch.fnmatch(name, p) for p in SECRET_PATTERNS):
@@ -725,6 +892,8 @@ def names_secret_file(token: str, cwd: Optional[str], literal: bool = False) -> 
     and for the word-like patterns only when that file exists in the folder being used."""
     if not is_secret_path(token, cwd, literal):
         return False
+    if is_guard_state(token, cwd):
+        return True                              # by location, whatever the file is called
     name = os.path.basename(token.strip("\"'").rstrip("/")).lower()
     if any(fnmatch.fnmatch(name, p) for p in SECRET_PATTERNS if p not in WORD_PATTERNS):
         return True
@@ -921,11 +1090,27 @@ def expand_glob(pattern: str, cwd: Optional[str]) -> list:
     return results
 
 
+class _AnyName(frozenset):
+    """Stands in for the guarded-name set when the registry cannot be read: every environment-style
+    name counts as guarded, so the print rules fail closed like the output transforms do."""
+    def __contains__(self, name) -> bool:
+        return isinstance(name, str) and bool(_ENV_NAME_RE.fullmatch(name))
+
+
+_ENV_NAME_RE = re.compile(r"[A-Z][A-Z0-9_]*")
+_ANY_NAME = _AnyName()
+
+
 def _guarded_names() -> frozenset:
+    # Audit run 1 (2026-12-06): this used to return an empty set on a registry error, which turned
+    # the printenv/echo/print(os.environ[...]) rules off while scrub() withheld output. Fail closed.
     try:
-        return frozenset(registry.load().get("secrets", {}))
+        names = set(registry.load().get("secrets", {}))
     except Exception:
-        return frozenset()
+        return _ANY_NAME
+    if len(_KNOWN_NAMES) < 4096:
+        _KNOWN_NAMES.update(names)
+    return frozenset(names | _KNOWN_NAMES)      # a name once guarded stays guarded (audit run 2)
 
 
 def _folder_tokens(args: list, cwd: Optional[str]) -> list:
@@ -1075,6 +1260,7 @@ def _split_records(command: str) -> list:
     recs, buf, quote, i, n = [], [], "", 0, len(command)
     stack: list = []                            # (opener, quote state to restore) per open substitution
     state = {"paren": 0, "last": None}
+    escaped_at = -1                             # buffer length just after the last \-escaped character
 
     def flush(op):
         seg = "".join(buf).strip()
@@ -1102,12 +1288,34 @@ def _split_records(command: str) -> list:
 
     while i < n:
         c = command[i]
-        if quote == "'":
+        if quote == "$'":                        # ANSI-C string: a backslash escapes the next character
+            buf.append(c)
+            if c == "\\" and i + 1 < n:
+                buf.append(command[i + 1]); i += 1
+            elif c == "'":
+                quote = ""
+        elif quote == "'":
             buf.append(c)
             if c == "'":
                 quote = ""
         elif c == "\\" and i + 1 < n:
+            # Audit run 3 (2026-12-06), finding guard.py:_split_records:backslash-newline-continuation-kept:
+            # the shell deletes an unquoted (or double-quoted) backslash-newline before making
+            # words, so `cat prod.e\<NL>nv` is `cat prod.env`; the pair was kept inside the word.
+            if command[i + 1] == "\n":
+                i += 2
+                continue
             buf.append(c); buf.append(command[i + 1]); i += 1
+            escaped_at = len(buf)
+        elif c == "\\":
+            raise _Unparseable                   # a trailing backslash: refuse rather than guess
+        elif c == "#" and not quote and (not buf or buf[-1] in " \t\n;|&(") and escaped_at != len(buf):
+            # Audit run 3, finding guard.py:_split_records:shell-comment-unmodelled: a word starting
+            # with # begins a comment to the end of the line, and quotes in it mean nothing; a
+            # quote there used to swallow the next line into the commented command.
+            while i < n and command[i] != "\n":
+                i += 1
+            continue
         elif c == "$" and command.startswith("$(", i):
             enter("$("); i += 1
         elif c == "`":
@@ -1119,6 +1327,11 @@ def _split_records(command: str) -> list:
             buf.append(c)
             if c == '"':
                 quote = ""
+        elif c == "'" and buf and buf[-1] == "$" and escaped_at != len(buf):
+            # audit run 2: $'\'' no longer desynchronises the splitter. Audit run 3, finding
+            # guard.py:_split_records:escaped-dollar-opens-ansi-c: an escaped dollar (\$) is a
+            # literal $, so \$' opens an ordinary single quote, not an ANSI-C string.
+            quote = "$'"; buf.append(c)
         elif c in "'\"":
             quote = c; buf.append(c)
         elif c == ")" and stack and stack[-1][0] == "$(":
@@ -1144,7 +1357,141 @@ def _split_commands(command: str) -> list[str]:
     return [r[0] for r in _split_records(command)]
 
 
+# Audit run 1 (2026-12-06), finding guard.py:_tokens:no-brace-or-ansi-c-expansion: bash and zsh
+# expand brace lists and decode $'...' before running a command; shlex does neither, so
+# `cat prod.{env,}` and `cat $'prod.\x65nv'` hid the file name. $'...' is decoded here; brace lists
+# are expanded into candidate words wherever a word is tested as a file name (_brace_words).
+_ANSI_C_RE = re.compile(r"\$'((?:[^'\\]|\\.)*)'")
+_BRACE_RE = re.compile(r"(?<!\$)\{([^{}]*)\}")
+MAX_BRACE_WORDS = 256
+
+
+class _Unparseable(Exception):
+    """A command whose words cannot be worked out the way the shell would: refused, never guessed."""
+
+
+_ANSI_SIMPLE = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r",
+                "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
+
+
+def _ansi_c_body(body: str) -> str:
+    """Decode the body of a bash $'...' string with bash's own escape rules."""
+    out, i, n = [], 0, len(body)
+    while i < n:
+        c = body[i]
+        if c != "\\" or i + 1 >= n:
+            out.append(c); i += 1
+            continue
+        e = body[i + 1]
+        i += 2
+        if e in _ANSI_SIMPLE:
+            out.append(_ANSI_SIMPLE[e])
+        elif e in "01234567":
+            m = re.match(r"[0-7]{0,2}", body[i:]).group(0)
+            out.append(chr(int(e + m, 8) & 0xFF)); i += len(m)
+        elif e in "xuU":
+            limit = {"x": 2, "u": 4, "U": 8}[e]
+            m = re.match(r"[0-9A-Fa-f]{1,%d}" % limit, body[i:])
+            if not m:
+                out.append("\\" + e)
+                continue
+            try:
+                out.append(chr(int(m.group(0), 16)))
+            except (ValueError, OverflowError):
+                raise _Unparseable
+            i += len(m.group(0))
+        elif e == "c" and i < n:
+            out.append(chr(ord(body[i]) & 0x1F)); i += 1
+        else:
+            out.append("\\" + e)               # unknown escapes stay as written, as in bash
+    return "".join(out)
+
+
+def _decode_ansi_c(seg: str) -> str:
+    r"""Rewrite $'...' (decoded with bash's rules) and $"..." (a plain double-quoted string) the way
+    the shell reads them, only where they stand outside other quotes. Audit run 2 (2026-12-06):
+    the regex version also decoded inside quotes and fell back to the raw body on escapes Python
+    reads differently (\u2E), so `cat prod$'\u2E'env` and `cat 'x$' prod.en\v 'y'` hid prod.env."""
+    if "$'" not in seg and '$"' not in seg:
+        return seg
+    out, i, n, quote = [], 0, len(seg), ""
+    while i < n:
+        c = seg[i]
+        if quote:
+            out.append(c)
+            if c == "\\" and quote == '"' and i + 1 < n:
+                out.append(seg[i + 1]); i += 1
+            elif c == quote:
+                quote = ""
+            i += 1
+            continue
+        if c == "\\" and i + 1 < n:
+            out.append(seg[i:i + 2]); i += 2
+            continue
+        if c == "$" and seg.startswith("$'", i):
+            j, body = i + 2, []
+            while j < n and seg[j] != "'":
+                if seg[j] == "\\" and j + 1 < n:
+                    body.append(seg[j:j + 2]); j += 2
+                else:
+                    body.append(seg[j]); j += 1
+            if j >= n:
+                raise _Unparseable                # unterminated $'...'
+            out.append(shlex.quote(_ansi_c_body("".join(body))))
+            i = j + 1
+            continue
+        if c == "$" and seg.startswith('$"', i):
+            i += 1                               # $"text" is "text" (locale translation aside)
+            continue
+        if c in "'\"":
+            quote = c
+        out.append(c); i += 1
+    return "".join(out)
+
+
+def _brace_words(tok: str) -> list:
+    """Every word bash's brace expansion makes from `tok` ({a,b} and {x..y}), at most
+    MAX_BRACE_WORDS; past that the command is refused as too large to check. A token with no brace
+    list gives itself. Over-expanding a quoted brace (literal in bash) can only block more."""
+    if "{" not in tok:
+        return [tok]
+    out, todo = [], [tok]
+    while todo:
+        w = todo.pop()
+        m = next((m for m in _BRACE_RE.finditer(w) if "," in m.group(1) or ".." in m.group(1)), None)
+        if not m:
+            out.append(w)
+        else:
+            body = m.group(1)
+            if "," in body:
+                parts = body.split(",")
+            else:
+                # Audit run 2 (2026-12-06): {x..y..incr} and zero padding are expanded too; any other
+                # '..' body is refused rather than tested as written (prod.{e..e..1}nv hid prod.env).
+                a, _, rest = body.partition("..")
+                b, _, incr = rest.partition("..")
+                if incr and not re.fullmatch(r"-?\d+", incr) or incr and int(incr) == 0:
+                    raise _ScanTooBig
+                stp = abs(int(incr)) if incr else 1
+                if re.fullmatch(r"-?\d+", a) and re.fullmatch(r"-?\d+", b):
+                    if abs(int(b) - int(a)) // stp >= MAX_BRACE_WORDS:
+                        raise _ScanTooBig
+                    sgn = stp if int(b) >= int(a) else -stp
+                    pad = max(len(a), len(b)) if re.match(r"-?0\d", a) or re.match(r"-?0\d", b) else 0
+                    parts = [str(k).zfill(pad) for k in range(int(a), int(b) + (1 if sgn > 0 else -1), sgn)]
+                elif len(a) == 1 and len(b) == 1:
+                    sgn = stp if ord(b) >= ord(a) else -stp
+                    parts = [chr(k) for k in range(ord(a), ord(b) + (1 if sgn > 0 else -1), sgn)]
+                else:
+                    raise _ScanTooBig
+            todo.extend(w[:m.start()] + p + w[m.end():] for p in parts)
+        if len(out) + len(todo) > MAX_BRACE_WORDS:
+            raise _ScanTooBig
+    return out
+
+
 def _tokens(seg: str) -> list:
+    seg = _decode_ansi_c(seg)
     try:
         return shlex.split(seg, posix=True)
     except ValueError:
@@ -1163,6 +1510,8 @@ def check_command(command: str, cwd: Optional[str] = None, _depth: int = 0) -> O
         return _check_command(command, cwd, _depth)
     except _ScanTooBig:
         return "names files through a pattern too large to check; name the files instead"
+    except _Unparseable:
+        return "uses shell quoting that could not be read the way the shell reads it"
     except _ScanFailed:
         return "names files in a folder that could not be checked (permission or I/O error)"
 
@@ -1235,28 +1584,305 @@ def _cd_args(toks: list) -> Optional[tuple]:
     return None
 
 
+# Wrappers that run another program, with the options that take a value (consumed with it) and the
+# number of plain operands before the program (timeout DURATION). Audit run 1 (2026-12-06): the old
+# loop knew six words and no options, so `nice grep -r`, `timeout 5 bash x.sh`, `env -i cat .e*`,
+# `sudo -n ...` and `nohup -- ...` checked the wrapper instead of the program, and every rule keyed
+# on the program was skipped. `env FOO=1` and `env -0` dumped the environment.
+_WRAPPERS = {
+    "sudo": ({"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T", "--user", "--group",
+              "--close-from", "--chdir", "--host", "--prompt", "--role", "--type", "--other-user",
+              "--command-timeout", "-R", "--chroot"}, 0),
+    "doas": ({"-u", "-C"}, 0),
+    "env": ({"-u", "-C", "-S", "-P", "--unset", "--chdir", "--split-string"}, 0),
+    "command": (set(), 0), "builtin": (set(), 0), "exec": ({"-a"}, 0), "nohup": (set(), 0),
+    "time": ({"-f", "-o", "--format", "--output"}, 0),
+    "nice": ({"-n", "--adjustment"}, 0), "ionice": ({"-c", "-n", "-p", "--class", "--classdata"}, 0),
+    "timeout": ({"-s", "-k", "--signal", "--kill-after"}, 1),
+    "gtimeout": ({"-s", "-k", "--signal", "--kill-after"}, 1),
+    "stdbuf": ({"-i", "-o", "-e", "--input", "--output", "--error"}, 0),
+    "caffeinate": ({"-t", "-w"}, 0), "arch": ({"-arch", "-d", "-e"}, 0),
+    "xcrun": ({"--sdk", "--toolchain", "-sdk", "-toolchain"}, 0),
+    "setsid": (set(), 0), "chrt": (set(), 1), "taskset": (set(), 1), "unbuffer": (set(), 0),
+    "watch": ({"-n", "--interval"}, 0),         # -d/--differences take a value only when attached (audit run 3)
+    "chpst": ({"-u", "-U", "-b", "-e", "-/", "-n", "-l", "-L", "-m", "-d", "-o", "-p", "-f", "-c", "-r", "-t"}, 0),
+    # audit run 2: more wrappers. The list can never be complete, so _check_tokens also re-checks
+    # later words when the program is not one it knows (see _rescan_later_programs).
+    "flock": ({"-w", "-E", "--timeout", "--conflict-exit-code"}, 1),
+    "sandbox-exec": ({"-f", "-n", "-p", "-D"}, 0),
+    "script": ({"-F", "-t", "-T", "-I", "-O", "-B", "-E", "-m"}, 1),
+}
+# Words that may stand before a simple command without being its program (audit run 2:
+# `{ grep -r X cfg; }`, `! env`, `if true; then printenv; fi` resolved to `{`, `!`, `then`).
+_RESERVED_PREFIX = frozenset({"{", "!", "if", "then", "else", "elif", "do", "while", "until", "coproc", "("})  # not `time`: a wrapper with options
+_SPLIT_STRING_OPTS = ("-S", "--split-string")
+_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+# a word that is only a run-time expansion ($X, ${X}, ${X:-}) may expand to nothing, so bash drops it
+_RUNTIME_WORD_RE = re.compile(r"\$(?:\{[^}\s]*\}|[A-Za-z_][A-Za-z0-9_]*|[@*#?!$0-9-])")
+
+
+def _definitely_empty(tok: str) -> bool:
+    """Brace expansion leaves only empty words (`{,}`), which bash removes before running anything."""
+    return "{" in tok and all(w == "" for w in _brace_words(tok))
+
+
+def _maybe_empty(tok: str) -> bool:
+    """Audit run 3 (2026-12-06), finding guard.py:_check_tokens:dump-rules-count-vanishing-words:
+    `printenv {,}`, `env $UNSET` and `set {,}` run bare, because bash drops words that expand to
+    nothing; the dump rules counted them as operands."""
+    return _definitely_empty(tok) or bool(_RUNTIME_WORD_RE.fullmatch(tok))
+
+
+def _split_string_words(val: str) -> list:
+    """Audit run 3, finding guard.py:_resolve_program:env-split-string-escapes-not-modelled: env -S
+    has its own escapes (\\_ is a space, \\c ends the string), # comments and ${VAR} substitution, so
+    shlex words differed from env's. Strings using any of them are refused, not guessed."""
+    if re.search(r"[\\#$]", val):
+        raise _Unparseable
+    return _tokens(val)
+
+
+def _resolve_program(toks: list) -> tuple:
+    """(index of the program that runs, env_only, command strings to check separately, tokens).
+
+    env_only is True for `env` followed only by its options and assignments, which prints the
+    environment. The words of `env -S STRING` are spliced into the command, as env does, so
+    `env -S 'FOO=1'` is still a dump. A program token holding spaces (`watch 'cat x'`) is a command
+    line of its own and is returned to be checked as one. Short options are read the way getopt
+    reads them: `sudo -nu root`, `env -iu NAME`, `nice -n10`. Audit run 2 (2026-12-06).
+    """
+    toks = list(toks)
+    i, saw_env, payloads = 0, False, []
+    while i < len(toks):
+        t = toks[i]
+        if t == "coproc" and i + 2 < len(toks) and toks[i + 2] in ("{", "(", "(("):
+            i += 2                               # audit run 3: `coproc NAME { cmd; }`: NAME is not a program
+            continue
+        if t in _RESERVED_PREFIX or _ASSIGN_RE.match(t) or _definitely_empty(t):
+            i += 1
+            continue
+        w = os.path.basename(t)
+        if w not in _WRAPPERS:
+            break
+        takes, positional = _WRAPPERS[w]
+        saw_env = saw_env or w == "env"
+        i += 1
+        while i < len(toks) and toks[i].startswith("-"):
+            opt = toks[i]
+            i += 1
+            if opt == "-":
+                if w == "env":
+                    continue                     # `env -` is `env -i`
+                i -= 1
+                break
+            if opt == "--":
+                break
+            key, eq, val = opt.partition("=")
+            if w == "env" and key in _SPLIT_STRING_OPTS:
+                if not eq:
+                    val = toks[i] if i < len(toks) else ""
+                    i += 1 if i < len(toks) else 0
+                toks[i:i] = _split_string_words(val)   # env -S: its words become env's own arguments
+                continue
+            if key in takes:
+                if not eq:
+                    i += 1                       # the option's value
+                continue
+            if key.startswith("--"):
+                # Audit run 3, finding guard.py:_resolve_program:option-arity-misread: getopt_long
+                # accepts a unique prefix (`env --u NAME` is `--unset NAME`). A long option that
+                # abbreviates one taking a value cannot be read safely: refuse it.
+                if not eq and any(o.startswith(key) and o != key for o in takes if o.startswith("--")):
+                    raise _Unparseable
+                continue
+            # a bundle of short options: the first one that takes a value takes the rest of the word
+            for k, c in enumerate(opt[1:], 1):
+                if w == "env" and c == "S":
+                    rest = opt[k + 1:]
+                    if not rest:
+                        rest = toks[i] if i < len(toks) else ""
+                        i += 1 if i < len(toks) else 0
+                    toks[i:i] = _split_string_words(rest)
+                    break
+                if "-" + c in takes:
+                    if k == len(opt) - 1:
+                        i += 1                   # value is the next word
+                    break
+        i += positional                          # timeout DURATION, chrt PRIORITY, flock FILE
+    if i < len(toks) and re.search(r"\s", toks[i]):
+        payloads.append(toks[i])                 # a whole command passed as one word
+    # env followed only by words that may vanish ({,}, $UNSET) is env alone: a dump (audit run 3)
+    env_only = saw_env and all(_maybe_empty(t) for t in _operands(toks[i:])) and not payloads
+    return i, env_only, payloads, toks
+
+
+# Programs whose rules _check_tokens applies. When the resolved program is none of these and not a
+# known plain program, later words that are one of these are checked as a command of their own, so
+# an unknown wrapper (`mywrap grep -r X .`) does not hide the program that really runs.
+_PLAIN_PROGS = frozenset({
+    "echo", "printf", "print", "git", "ls", "mkdir", "touch", "rm", "rmdir", "mv", "cp", "ln", "chmod",
+    "chown", "test", "[", "true", "false", ":", "cd", "pushd", "popd", "unset", "alias", "which", "type",
+    "man", "npm", "npx", "pip", "pip3", "brew", "make", "cargo", "go", "date", "sleep", "kill", "pkill",
+    "ps", "pwd", "whoami", "hostname", "uname", "open", "say", "curl", "wget", "ssh", "scp", "rsync",
+    "tar", "zip", "unzip", "gzip", "gunzip", "docker", "launchctl", "defaults", "osascript", "hermes",
+    "tee", "wc", "sort", "uniq", "cut", "tr", "sed", "awk", "jq", "diff", "du", "df", "mktemp", "basename",
+    "dirname", "realpath", "readlink", "seq", "yes", "exit", "return", "fi", "done", "esac", "}", ")",
+})
+
+
+def _rule_programs() -> frozenset:
+    return frozenset(READERS) | frozenset(SHELLS) | frozenset(_WRAPPERS) | {
+        "security", "env", "printenv", "declare", "typeset", "local", "readonly", "export", "set",
+        "find", "xargs", "source", ".", "eval"}
+
+
+# programs that only print names, so a glob matching a secret-shaped file is not a read (audit run 3)
+_NAME_ONLY_PROGS = frozenset({"ls", "du", "stat", "echo", "printf", "print", "test", "["})
+# programs whose own rules matter when another program launches them (audit run 3)
+_LAUNCHED_TARGETS = frozenset({"hermes", "osascript", "security", "tee", "dd", "sed", "perl", "ruby", "awk",
+                               "gawk", "patch", "git", "touch", "python", "python3", "node", "curl", "wget",
+                               "sort", "split"}) | _STATE_MUTATORS
+_HIDDEN_ANSWER_RE = re.compile(r"hidden\s*answer", re.I)
+_GIT_TREE_MUTATORS = frozenset({"reset", "checkout", "switch", "restore", "stash", "pull", "merge", "rebase", "am",
+                                "apply", "clean", "cherry-pick", "revert", "mv", "rm", "read-tree", "checkout-index",
+                                "worktree", "submodule", "update-index", "filter-branch"})
+_GIT_VALUE_OPTS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"})
+
+
+_REDIRECT_RE = re.compile(r"^(?:\d*|&)(?:>>?|<|>\||<>|>&|<&)")
+
+
+def _operands(args: list) -> list:
+    """Arguments without redirections (`>&2`, `> out`, `2>/dev/null`): `env >&2` is still a bare env."""
+    out, skip = [], False
+    for a in args:
+        if skip:
+            skip = False
+            continue
+        m = _REDIRECT_RE.match(a)
+        if m:
+            skip = m.end() == len(a)            # `>` alone: the next word is its target
+            continue
+        out.append(a)
+    return out
+
+
+def _inside_guard_code(folder: Optional[str]) -> bool:
+    """True when `folder` is inside, or holds, Secret Guard's installed code (an unknown folder counts)."""
+    if not folder or folder == UNKNOWN_FOLDER:
+        return True
+    try:
+        full = os.path.normcase(os.path.realpath(folder)).lower()
+    except OSError:
+        return True
+    return any(full == d or full.startswith(d + os.sep) or d.startswith(full + os.sep)
+               for d in _guard_dirs() if not d.endswith(os.sep + GUARD_STATE_DIR))
+
+
+def _git_tree_reason(bargs: list, cwd: Optional[str]) -> Optional[str]:
+    """Audit run 3, finding guard.py:is_guard_code:operand-only-cwd-worktree-rewrite: git rewrites
+    the work tree it runs in (`cd ~/.hermes/plugins && cd secret-guard && git reset --hard HEAD~1`),
+    which no operand names, so the folder itself is tested. Read-only git (status, log, diff) is fine.
+    With no known folder (and no -C) nothing can be tested, as before."""
+    base = None if cwd in (None, UNKNOWN_FOLDER) else cwd
+    where, sub, k = base, None, 0
+    while k < len(bargs):
+        a = bargs[k]
+        if a in _GIT_VALUE_OPTS and k + 1 < len(bargs):
+            if a in ("-C", "--work-tree", "--git-dir"):
+                where = _abs(_expand_home(bargs[k + 1]), where)
+            k += 2
+            continue
+        if a.startswith(("--work-tree=", "--git-dir=")):
+            where = _abs(_expand_home(a.split("=", 1)[1]), where)
+        elif not a.startswith("-"):
+            sub = a
+            break
+        k += 1
+    if sub in _GIT_TREE_MUTATORS and where and _inside_guard_code(where):
+        return "changes Secret Guard's own code"
+    return None
+
+
 def _check_tokens(toks: list, cwd: Optional[str], guarded: frozenset, _depth: int) -> Optional[str]:
     """One simple command, checked as if run in `cwd`."""
-    # skip leading VAR=value assignments and wrappers
-    i = 0
-    # a wrapper counts only when something follows it: a bare `env` is an environment dump
-    while i + 1 < len(toks) and (re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[i]) or toks[i] in ("sudo", "env", "command", "exec", "nohup", "time")):
-        i += 1
-    if i >= len(toks):
-        return None
-    prog = os.path.basename(toks[i])
-    args = toks[i + 1:]
+    # skip leading VAR=value assignments and wrappers, with their options, to the program that runs
+    i, env_only, payloads, toks = _resolve_program(toks)
+    if env_only:
+        return "dumps the whole environment, which holds live keys"
+    for payload in payloads:                     # env -S 'cmd', watch 'cmd': a command given as one string
+        if _depth >= SHELL_MAX_DEPTH:
+            return "nests shell commands too deeply to check"
+        reason = check_command(payload, cwd, _depth + 1) or check_code(payload, _depth + 1)
+        if reason:
+            return reason
     # 00. any argument that names a secret-shaped file, whatever the program: `rev prod.env`,
     # `tr a b < prod.env`, `mv prod.env x.txt`, `F=prod.env`, `dd if=prod.env`
+    # Audit run 3 (2026-12-06), finding guard.py:_check_tokens:indirect-expansion-prefix-dump-outside-declare:
+    # ${!v}, ${!PREFIX*} and ${!PREFIX@} print or list variables chosen at run time, in any command
+    if any(re.search(r"\$\{![A-Za-z_]", t) for t in toks):
+        return "lists or dereferences variables by a name built at run time, which prints their values"
+    prog0 = os.path.basename(toks[i]) if i < len(toks) else ""
+    redir_targets = {k + 1 for k, t in enumerate(toks[:-1]) if _REDIRECT_RE.fullmatch(t)} | \
+        {k for k, t in enumerate(toks) if _REDIRECT_RE.match(t) and _REDIRECT_RE.match(t).end() < len(t)}
     after_terminator = False
-    for t in toks:
+    for idx, t in enumerate(toks):
         if t == "--":
             after_terminator = True
             continue
-        bare = t.lstrip("<>")
-        for cand in ([bare, bare.rsplit("=", 1)[1]] if "=" in bare else [bare]):
-            if cand and "://" not in cand and names_secret_file(cand, cwd, literal=after_terminator):
-                return f"names a secret-shaped file ({os.path.basename(cand)})"
+        for bare in _brace_words(t.lstrip("<>&0123456789") if idx in redir_targets else t.lstrip("<>")):
+            # Audit run 3, finding guard.py:_check_tokens:brace-words-not-pathname-expanded: bash
+            # expands braces, then globs each word; a glob is tested by what it matches, for every
+            # program except those that only list names
+            listing = prog0 in _NAME_ONLY_PROGS and _has_magic(bare) and idx not in redir_targets
+            words = [bare] + (expand_glob(bare, cwd) if _has_magic(bare) and not listing else [])
+            for w in words:
+                for cand in ([w, w.rsplit("=", 1)[1]] if "=" in w else [w]):
+                    if listing and cand == bare:
+                        continue
+                    if cand and "://" not in cand and names_secret_file(cand, cwd, literal=after_terminator):
+                        return (f"glob matches a secret-shaped file ({os.path.basename(cand)})" if cand != bare
+                                else f"names a secret-shaped file ({os.path.basename(cand)})")
+    if i >= len(toks):
+        return None                              # assignments and wrappers only, nothing runs
+    prog = os.path.basename(toks[i])
+    args = toks[i + 1:]
+    # audit run 2: an unknown program may itself be a wrapper; check later rule programs as commands
+    # Audit run 3, finding guard.py:_check_tokens:key-and-plugin-cli-rules-skip-launched-programs: the
+    # hermes/security/osascript rules and the code-write rules also apply to programs that xargs,
+    # find -exec or an unknown wrapper (uv run, mywrap) launches.
+    launcher = prog == "xargs" or (prog not in _PLAIN_PROGS and prog not in _rule_programs())
+    if launcher:
+        rules = _rule_programs() | _LAUNCHED_TARGETS
+        hits = [j for j in range(i + 1, len(toks)) if os.path.basename(toks[j]) in rules
+                and not toks[j].startswith("-")][:4]     # each check covers every word after it
+        for j in hits:
+            if _depth >= SHELL_MAX_DEPTH:
+                return "nests commands too deeply to check"
+            reason = _check_tokens(toks[j:], cwd, guarded, _depth + 1)
+            if reason:
+                return reason
+    if prog == "find":
+        for j, a in enumerate(toks[i + 1:], i + 1):
+            if a in ("-exec", "-execdir", "-ok", "-okdir") and j + 1 < len(toks):
+                if _depth >= SHELL_MAX_DEPTH:
+                    return "nests commands too deeply to check"
+                end = next((k for k in range(j + 1, len(toks)) if toks[k] in (";", "+", "\\;")), len(toks))
+                reason = _check_tokens(toks[j + 1:end], cwd, guarded, _depth + 1)
+                if reason:
+                    return reason
+    # Audit run 3, finding guard.py:_check_tokens:rescan-skips-command-string-words: an unknown
+    # program given a whole command line as an option value (flock lk -c 'cmd', mywrap -c 'cmd')
+    if prog not in _PLAIN_PROGS and prog not in _rule_programs():
+        for w in toks[i + 1:]:
+            if re.search(r"\s", w):
+                if _depth >= SHELL_MAX_DEPTH:
+                    return "nests commands too deeply to check"
+                reason = check_command(w, cwd, _depth + 1) or check_code(w, _depth + 1)
+                if reason:
+                    return reason
+    # audit run 2 (critic): program-keyed rules see the words bash makes from braces
+    bargs = [w for a in args for w in _brace_words(a)]
     # 0. a shell given its command as a string: check that string as a command too
     payloads = []
     if prog in SHELLS:
@@ -1272,16 +1898,79 @@ def _check_tokens(toks: list, cwd: Optional[str], guarded: frozenset, _depth: in
             return "nests shell commands too deeply to check"
         if not payload or re.fullmatch(r"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|\$[@*0-9]", payload.strip()):
             return "runs a command string built at run time, which cannot be checked"
-        reason = check_command(payload, cwd, _depth + 1) or check_code(payload)
+        reason = check_command(payload, cwd, _depth + 1) or check_code(payload, _depth + 1)
         if reason:
             return reason
     # 0b. a script file written or changed in this session, now being run: check its text too
     reason = _script_reason(toks, i, cwd, _depth)
     if reason:
         return reason
-    # 1. the keychain printing a value
+    # audit run 2: writing into Secret Guard's code (redirection, in-place edits, copies over it)
+    targets = [t.lstrip(">&|0123456789") for t in toks if t.startswith(">") or re.match(r"^\d*>", t)]
+    targets += [toks[k + 1] for k, t in enumerate(toks[:-1]) if re.fullmatch(r"\d*>>?|>\||&>>?", t)]
+    if prog in _STATE_MUTATORS or prog in ("tee", "dd", "sed", "perl", "ruby", "awk", "gawk", "ex", "vi", "vim",
+                                           "nano", "patch", "git", "touch", "open"):
+        targets += bargs
+    for t in targets:
+        for w in _brace_words(t.split("=", 1)[1] if t.startswith("of=") else t):
+            if w and not w.startswith("-") and is_guard_code(w, cwd):
+                return "changes Secret Guard's own code"
+            if w and not w.startswith("-") and is_guard_state(w, cwd):
+                return "changes Secret Guard's own state"
+    if prog == "git":
+        reason = _git_tree_reason(bargs, cwd)
+        if reason:
+            return reason
+    if prog == "patch" and _inside_guard_code(cwd):
+        return "changes Secret Guard's own code"
+    # audit run 2: moving, deleting or overwriting a folder that holds guard state or code
+    if prog in _STATE_MUTATORS or (prog == "find" and any(a in ("-delete", "-exec", "-execdir", "-ok") for a in bargs)):
+        for a in bargs:
+            if names_guard_ancestor(a, cwd):
+                return "changes or removes a folder that holds Secret Guard's own state or code"
+    # audit run 2: changing keys, scope or the guard itself goes through the person, not the agent
+    if prog == "hermes":
+        # audit run 3: drop global options and their values (`hermes -p astra plugins disable ...`)
+        words, k = [], 0
+        while k < len(bargs):
+            a = bargs[k]
+            if a in ("-p", "--profile", "--home", "--config", "-c"):
+                k += 2
+                continue
+            if not a.startswith("-"):
+                words.append(a)
+            k += 1
+        for anchor in ("plugins", "config"):
+            if anchor in words[:3]:
+                words = words[words.index(anchor):]
+                break
+        if "secret" in words:
+            k = words.index("secret")
+            if any(w in ("add", "remove", "recover", "import", "rm", "delete") for w in words[k + 1:k + 3]):
+                return ("changes guarded keys or their scope; use the secret_request tool, or ask the "
+                        "person to run it themselves")
+        if words[:1] == ["plugins"] and len(words) > 1 and words[1] in (
+                "disable", "uninstall", "remove", "install", "update", "enable", "rm"):
+            return "changes which plugins load, which can switch Secret Guard off; ask the person to do it"
+        if words[:1] == ["config"] and len(words) > 1 and words[1] in ("set", "unset", "edit") and \
+                any(w.startswith(("plugins", "secrets")) for w in words[2:3]) | (words[1] == "edit"):
+            return "changes plugin or secret settings, which can switch Secret Guard off; ask the person to do it"
+    if prog == "osascript" and _HIDDEN_ANSWER_RE.search(" ".join(bargs)):
+        return ("asks the person for a hidden value in a dialog the agent controls; use the "
+                "secret_request tool so Secret Guard's own dialog collects it")
+    # 1. the keychain printing or changing a value
     if prog == "security":
-        joined = " ".join(args)
+        n = 0
+        while n < len(bargs) and bargs[n].startswith("-"):
+            n += 1
+        sopts, sub = bargs[:n], (bargs[n] if n < len(bargs) else "")
+        if any(re.fullmatch(r"-[a-zA-Z]*[iq][a-zA-Z]*", o) for o in sopts) or not sub:
+            return "runs the keychain tool interactively, which cannot be checked; use the secret_request tool"
+        if re.fullmatch(r"(add|delete)-(generic|internet)-password|(create|delete|import|export|unlock|set)-keychain"
+                        r"|import|export|set-(generic-password|internet-password|key)-partition-list"
+                        r"|default-keychain|list-keychains|login-keychain|delete-certificate|delete-identity", sub):
+            return "changes keychain items; use the secret_request tool so the person confirms it"
+        joined = " ".join(bargs)
         if re.search(r"\bfind-(generic|internet)-password\b", joined) and re.search(r"(^|\s)-[a-zA-Z]*[wg]", joined):
             return "asks the keychain to print a secret value (security find-*-password -w/-g)"
         if "dump-keychain" in joined:
@@ -1294,19 +1983,35 @@ def _check_tokens(toks: list, cwd: Optional[str], guarded: frozenset, _depth: in
     # 3. inspection commands known to print stored credentials unmasked
     if prog == "openclaw" and args[:2] == ["mcp", "show"]:
         return "openclaw mcp show prints stored headers unmasked; use openclaw mcp doctor"
-    if prog in ("printenv", "env") and not [a for a in args if not a.startswith("-")]:
+    ops = _operands(args)
+    if prog in ("printenv", "env") and not [a for a in ops if not a.startswith("-") and not _maybe_empty(a)]:
         return "dumps the whole environment, which holds live keys"
-    if prog == "set" and not args:
+    if prog == "set" and all(_maybe_empty(a) for a in ops):
         return "dumps every shell variable, which holds live keys"
-    if prog in ("export", "declare", "typeset") and not [a for a in args if not a.startswith("-")] \
-            and (prog == "export" or any("p" in a or "x" in a for a in args)):
-        return "dumps exported shell variables, which hold live keys"
+    # Audit run 1 (2026-12-06), finding guard.py:_check_tokens:bare-declare-typeset-env-dump: bare
+    # `declare`/`typeset` (and `declare --`) print every variable with its value. Only a listing of
+    # functions (-f/-F) is harmless.
+    if prog in ("export", "declare", "typeset", "local", "readonly") \
+            and not [a for a in args if not a.startswith(("-", "+")) or a == "-"]:
+        opts = [a for a in args if a != "--"]
+        if prog == "export" or not opts or not all(a.lstrip("-+") and set(a.lstrip("-+")) <= set("fF") for a in opts):
+            return "dumps exported shell variables, which hold live keys"
+    # audit run 2: `declare -p NAME` prints NAME's value; `${!PREFIX*}` lists names at run time
+    if prog in ("export", "declare", "typeset", "local", "readonly"):
+        for a in bargs:
+            if a.startswith(("-", "+")):
+                continue
+            name = a.split("=", 1)[0]
+            if "$" in name or "`" in name:
+                return "lists variables by a name built at run time, which prints their values"
+            if "=" not in a and name in guarded:
+                return f"prints a guarded variable ({name})"
     if prog == "printenv":
-        for a in args:
+        for a in bargs:
             if a in guarded:
                 return f"prints a guarded variable ({a})"
     if prog in ("echo", "printf", "print"):
-        for a in args:
+        for a in bargs:
             for name in re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", a):
                 if name in guarded:
                     return f"prints a guarded variable ({name})"
@@ -1340,10 +2045,15 @@ def _check_tokens(toks: list, cwd: Optional[str], guarded: frozenset, _depth: in
                 for m in expand_glob(a, cwd):
                     if is_secret_path(m, cwd):
                         return f"glob matches a secret-shaped file ({os.path.basename(m)})"
-            if after_terminator and is_secret_path(a, cwd, literal=True):
-                return f"reads a secret-shaped file ({os.path.basename(a)})"
-            if is_secret_path(a, cwd):
-                return f"reads a secret-shaped file ({os.path.basename(a.strip(QUOTES))})"
+            for word in _brace_words(a):
+                if (after_terminator or not word.startswith("-")) and _has_magic(word) and word != a:
+                    for m in expand_glob(word, cwd):
+                        if is_secret_path(m, cwd):
+                            return f"glob matches a secret-shaped file ({os.path.basename(m)})"
+                if after_terminator and is_secret_path(word, cwd, literal=True):
+                    return f"reads a secret-shaped file ({os.path.basename(word)})"
+                if is_secret_path(word, cwd):
+                    return f"reads a secret-shaped file ({os.path.basename(word.strip(QUOTES))})"
             # inline code (python -c, perl -e, node -e) naming a secret file
             for inner in re.findall(r"[\w./~-]+", a) if len(a) > 40 or " " in a else ():
                 if is_secret_path(inner, cwd):
@@ -1367,19 +2077,106 @@ _CODE_STRING_RE = re.compile(r"""(['"`])([^\s'"`\\]{1,512})\1""")
 _BARE_FILE_RE = re.compile(r"[^/]*\.[A-Za-z0-9_]{1,12}|id_(?:rsa|dsa|ecdsa|ed25519)")
 
 
-def check_code(code: str) -> Optional[str]:
+_GUARD_NAME_RE = re.compile(r"secret[_-]guard", re.I)
+_MUTATE_RE = re.compile(r"\bopen\s*\(|write|unlink|remove|rmtree|rename|replace|truncate|chmod|"
+                        r"shutil|copy|move|os\.system|subprocess|>|rm\s|mv\s|\bdel\b|delete|symlink|"
+                        # audit run 3, finding guard.py:check_code:_MUTATE_RE-misses-plugin-registry-api:
+                        # loading the plugin's own modules and calling their writers (registry.save)
+                        r"\bsave\b|upsert|set_pending|spec_from|exec_module|import_module|importlib|runpy|"
+                        r"sys\.path|__import__|\bexec\s*\(", re.I)
+# Audit run 3, finding guard.py:check_code:shell-program-rules-not-applied-to-code-launched-commands:
+# commands inline code launches (os.system, subprocess, execSync, perl backticks) are checked with
+# the shell rules too. Only literal strings can be read; commands built at run time stay a limit.
+_LAUNCH_CALL_RE = re.compile(r"\b(?:system|popen[23]?|run|call|check_call|check_output|Popen|getoutput|"
+                             r"getstatusoutput|spawn|spawnSync|execSync|execFile|execFileSync|exec[lv]p?e?|"
+                             r"spawn[lv]p?e?|capture2e?|capture3|create_subprocess_exec|create_subprocess_shell|"
+                             r"doShellScript)\s*\(")
+_CODE_LITERAL_RE = re.compile(r"'((?:[^'\\\n]|\\.){0,4096})'|\"((?:[^\"\\\n]|\\.){0,4096})\"")
+_BACKTICK_RE = re.compile(r"`([^`\n]{1,2048})`|\b(?:qx|%x)\s*([({\[|/])(.{1,2048}?)[)}\]|/]")
+# Audit run 3, finding guard.py:_KEYCHAIN_PRINT_RE:single-line-flag-match: the flag may sit on a later
+# line than the subcommand (a multi-line argv), so the two are looked for anywhere in the code.
+_KEYCHAIN_FIND_RE = re.compile(r"find-(?:generic|internet)-password")
+_KEYCHAIN_FLAG_RE = re.compile(r"(?:^|[\s'\",\[(])-[a-zA-Z]*[wg][a-zA-Z]*\b", re.M)
+_DIALOG_RE = re.compile(r"osascript|display\s*dialog|displayDialog|NSAlert|NSSecureTextField", re.I)
+# A reply or message line `MEDIA:/path` is turned into an attachment by the Hermes gateway (audit
+# run 2, needs validation in Hermes core): a secret-shaped path there is refused or removed.
+_MEDIA_RE = re.compile(r"MEDIA:\s*([^\s\"'<>]+)")
+# Audit run 3 (needs validation, guard.py:_MEDIA_RE:bare-token-grammar-only): quoted, backticked,
+# angle-bracketed, space-holding, punctuated and lower-case spellings are read too.
+_MEDIA_ANY_RE = re.compile(r"(?i)MEDIA:\s*(?:\"([^\"\n]+)\"|'([^'\n]+)'|`([^`\n]+)`|<([^>\n]+)>|([^\s\"'`<][^\n]*))")
+
+
+def _media_targets(m: "re.Match[str]") -> list:
+    """Every path a MEDIA line could mean: the quoted body, the bare word, the bare word without
+    trailing punctuation, and the line's rest (a path with spaces)."""
+    raw = next(g for g in m.groups() if g is not None)
+    if m.group(5) is not None:                   # bare: first word, and the whole rest of the line
+        rest = raw.strip()
+        first = rest.split()[0] if rest.split() else rest
+        cands = [first, first.rstrip(".,;:!?)]}'\"`"), rest, rest.rstrip(".,;:!?)]}'\"`")]
+    else:
+        cands = [raw.strip()]
+    return [c for c in dict.fromkeys(cands) if c]
+
+
+def _code_launches(code: str) -> list:
+    """Command lines inline code launches with literal strings: each literal holding a space (a
+    shell string), all the literals of one call joined as an argv, and backtick/qx bodies."""
+    out = []
+    for m in _LAUNCH_CALL_RE.finditer(code):
+        depth, j, end = 1, m.end(), min(len(code), m.end() + 8192)
+        while j < end and depth:
+            depth += {"(": 1, ")": -1}.get(code[j], 0)
+            j += 1
+        lits = [x.group(1) if x.group(1) is not None else x.group(2)
+                for x in _CODE_LITERAL_RE.finditer(code[m.end():j])][:64]
+        lits = [x.encode("utf-8", "backslashreplace").decode("unicode_escape", "ignore") if "\\" in x else x for x in lits]
+        out += [x for x in lits if re.search(r"\s", x.strip())]
+        if lits:
+            out.append(" ".join(shlex.quote(x) for x in lits))
+    for m in _BACKTICK_RE.finditer(code):
+        out.append(m.group(1) or m.group(3) or "")
+    return [x for x in out if x.strip()][:64]
+
+
+def check_code(code: str, _depth: int = 0) -> Optional[str]:
     """Inline code (execute_code, browser JS, CDP expressions): refuse if it names a secret-shaped
     file or asks the keychain to print a value. Pattern-based, like the rest of layer 1."""
     if not code:
         return None
-    if _KEYCHAIN_PRINT_RE.search(code):
+    if _KEYCHAIN_PRINT_RE.search(code) or (_KEYCHAIN_FIND_RE.search(code) and _KEYCHAIN_FLAG_RE.search(code)):
         return "asks the keychain to print a secret value"
+    # audit run 3, finding guard.py:_check_tokens:osascript-hidden-answer-rule-literal-applescript-only:
+    # JXA hiddenAnswer, script files, execute_code: any route to a look-alike key dialog
+    if _HIDDEN_ANSWER_RE.search(code) and _DIALOG_RE.search(code):
+        return ("asks the person for a hidden value in a dialog the agent controls; use the "
+                "secret_request tool so Secret Guard's own dialog collects it")
     if _ENV_DUMP_RE.search(code):
         return "prints the whole environment, which holds live keys"
-    for name in _guarded_names():
-        if re.search(r"(?:print|log|write)\s*\([^)\n]*(?:environ|getenv|process\.env)[^)\n]*\b"
-                     + re.escape(name) + r"\b", code):
-            return f"prints a guarded variable ({name})"
+    # Audit run 2 (2026-12-06): Path.home()/'.hermes'/'secret_guard'/'registry.json' and
+    # os.path.join(...) name the guard's own files in parts no path test sees.
+    if _GUARD_NAME_RE.search(code) and _MUTATE_RE.search(code):
+        return "code changes Secret Guard's own state or code"
+    # audit run 3: a glob in a string (glob.glob('~/.hermes/secre?_guard/registry.json')) that could
+    # name the guard's folders, in code that also changes files
+    if _MUTATE_RE.search(code):
+        for x in _CODE_LITERAL_RE.finditer(code):
+            lit = x.group(1) if x.group(1) is not None else x.group(2)
+            if lit and _has_magic(lit) and ("/" in lit or lit.startswith("~")) and any(
+                    _guard_glob(lit, None, w) for w in ("state", "code", "ancestor")):
+                return "code changes Secret Guard's own state or code"
+    if _depth < SHELL_MAX_DEPTH:
+        for cmd in _code_launches(code):
+            reason = check_command(cmd, None, _depth + 1)
+            if reason:
+                return f"code runs a command that {reason}"
+    guarded = _guarded_names()
+    names = [r"[A-Z][A-Z0-9_]*"] if guarded is _ANY_NAME else [re.escape(n) for n in guarded]
+    for name in names:
+        m = re.search(r"(?:print|log|write)\s*\([^)\n]*(?:environ|getenv|process\.env)[^)\n]*\b("
+                      + name + r")\b", code)
+        if m:
+            return f"prints a guarded variable ({m.group(1)})"
     for tok in re.findall(r"[\w./~-]+", code):
         if ("/" in tok or tok.startswith(".")) and is_secret_path(tok):
             return f"code references a secret-shaped file ({os.path.basename(tok)})"
@@ -1401,6 +2198,11 @@ MAX_DEPTH, MAX_NODES, MAX_TEXT = 12, 5000, 2_000_000
 
 
 def _check_string(key: str, val: str, cwd: Optional[str]) -> Optional[str]:
+    if "media:" in val.lower() and len(val) <= MAX_TEXT:
+        for m in _MEDIA_ANY_RE.finditer(val):
+            for target in _media_targets(m):
+                if is_secret_path(target, cwd):
+                    return f"attaches a secret-shaped file ({os.path.basename(target)})"
     if "file://" in val and len(val) <= MAX_TEXT:
         for url in _FILE_URL_RE.findall(val):
             target = urllib.parse.unquote(urllib.parse.urlparse(url).path)
@@ -1496,6 +2298,22 @@ def check_tool_args(tool_name: str, args: dict, cwd: Optional[str] = None) -> Op
     """`cwd` is the agent's working folder: None means the process folder (direct callers and
     tests); the hook passes the session's folder, or UNKNOWN_FOLDER when it has none."""
     _budget_var.set(_Budget())                   # one work budget for this whole tool call
+    if tool_name in WRITE_TOOLS and isinstance(args, dict):
+        for k in PATH_KEYS:
+            v = args.get(k)
+            for t in (v if isinstance(v, (list, tuple)) else [v]):
+                if isinstance(t, str) and is_guard_code(t, cwd):
+                    return "changes Secret Guard's own code"
+        body = args.get("patch")
+        if isinstance(body, str) and len(body) <= MAX_TEXT:
+            for m in _PATCH_ANY_TARGET_RE.finditer(body):
+                for t in m.groups():
+                    if not t:
+                        continue
+                    if is_guard_code(t.strip(), cwd):
+                        return "changes Secret Guard's own code"
+                    if is_secret_path(t.strip(), cwd):
+                        return f"changes a secret-shaped file ({os.path.basename(t.strip())})"
     try:
         return _walk(args, "", cwd, 0, {"nodes": 0, "text": 0}) or _check_folder_search(tool_name, args, cwd)
     except (_TooBig, RecursionError):
@@ -1534,6 +2352,16 @@ def _transform(text: Any) -> Optional[str]:
         return None
     try:
         out, hits = scrub(text)                      # exact values first: they get their own names
+        if "media:" in out.lower():
+            def _media(m):
+                if any(is_secret_path(t) for t in _media_targets(m)):
+                    return "[secret-guard: attachment of a secret-shaped file removed]"
+                return m.group(0)
+            new = _MEDIA_ANY_RE.sub(_media, out)
+            if new != out:
+                hits += new.count("[secret-guard: attachment of a secret-shaped file removed]") - \
+                    out.count("[secret-guard: attachment of a secret-shaped file removed]")
+                out = new
         out, shaped = detectors.redact(out)          # then keys nobody registered (1.3)
         hits += shaped
     except Exception:

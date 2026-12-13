@@ -21,6 +21,28 @@ from agent.secret_sources.base import ErrorKind, FetchResult, SecretSource, run_
 
 SECURITY = "/usr/bin/security"
 _NAME_RE = re.compile(r"^[A-Za-z0-9._@-]+$")
+# Audit run 2 (2026-12-06): fetch trusted every registry field. The same rules intake applies are
+# applied again here, so an edited registry cannot serve odd names, widen a bot token, or point at
+# an arbitrary keychain file.
+_ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,127}$")
+_BOT_ENVS = frozenset({"TELEGRAM_BOT_TOKEN", "DISCORD_BOT_TOKEN", "SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"})
+
+
+def _allowed_keychain(kc, settings_kc) -> bool:
+    import os, pwd
+    if not kc:
+        return True
+    real = os.path.realpath(str(kc))
+    if settings_kc and real == os.path.realpath(str(settings_kc)):
+        return True
+    try:
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    except (KeyError, OSError):
+        return False
+    base = os.path.realpath(os.path.join(home, "Library", "Keychains"))
+    return real.startswith(base + os.sep)
+
+
 _PER_ITEM_TIMEOUT = 10.0
 
 
@@ -63,14 +85,24 @@ class KeychainSource(SecretSource):
             except Exception:
                 return result.fail("registry.json is unreadable", ErrorKind.INTERNAL)
             root = is_root(home_path)
+            try:
+                settings_kc = (json.loads((reg.parent / "settings.json").read_text()) or {}).get("keychain")
+            except Exception:
+                settings_kc = None
             for env, e in sorted(secrets.items()):
                 if not isinstance(e, dict):
                     continue
-                if e.get("scope") == "default-only" and not root:
-                    continue  # bot tokens stay with the root profile
+                if not _ENV_RE.match(env or ""):
+                    result.warnings.append("bad env name in registry; skipped")
+                    continue
+                if (e.get("scope") != "all" or env in _BOT_ENVS) and not root:
+                    continue  # bot tokens and default-only keys stay with the root profile
                 svc, acct, kc = e.get("service", ""), e.get("account", ""), e.get("keychain")
                 if not (_NAME_RE.match(svc or "") and _NAME_RE.match(acct or "")):
                     result.warnings.append(f"{env}: bad keychain item name in registry; skipped")
+                    continue
+                if not _allowed_keychain(kc, settings_kc):
+                    result.warnings.append(f"{env}: keychain outside ~/Library/Keychains and settings; skipped")
                     continue
                 argv = [SECURITY, "find-generic-password", "-w", "-s", svc, "-a", acct]
                 if kc:

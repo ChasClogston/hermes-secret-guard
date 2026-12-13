@@ -38,7 +38,14 @@ def _plan(env: str, service: str, account: str, kc: Optional[str], scope_arg: Op
         if entry and (entry["service"], entry.get("keychain")) != (service, kc):
             raise IntakeError(f"{env} is registered to {entry['service']}; remove it first to move it. "
                               "Nothing was changed.")
-        return "add", scope_arg or (entry or {}).get("scope") or registry.default_scope(env)
+        # Audit run 1 (2026-12-06), finding intake.py:_plan:add-path-scope-override-on-orphaned-entry:
+        # re-adding a registered key whose keychain item is gone took the caller's scope over the
+        # registered one, so secret_request could widen a default-only key to every profile with a
+        # dialog that showed neither. The registered scope stands, as on the replace path.
+        if entry and scope_arg and scope_arg != entry["scope"]:
+            raise IntakeError(f"{env} is registered with scope {entry['scope']}; to change scope, remove it and add "
+                              "it again. Nothing was changed.")
+        return "add", (entry or {}).get("scope") or scope_arg or registry.default_scope(env)
     if not entry or (entry["service"], entry["account"], entry.get("keychain")) != (service, account, kc):
         raise IntakeError(f"a keychain item named {service} already exists but is not registered to {env}. "
                           "If it is yours, register it first with `hermes secret import <helper script>`, or "
@@ -47,6 +54,17 @@ def _plan(env: str, service: str, account: str, kc: Optional[str], scope_arg: Op
         raise IntakeError(f"{env} is registered with scope {entry['scope']}; to change scope, remove it and add "
                           "it again. Nothing was changed.")
     return "replace", entry["scope"]
+
+
+def _is_user_keychain(kc: Optional[str]) -> bool:
+    import pwd
+    try:
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    except (KeyError, OSError):
+        return True                              # cannot tell: treat as real (refuse)
+    real = os.path.realpath(os.path.expanduser(str(kc))).lower()
+    base = os.path.realpath(os.path.join(home, "Library", "Keychains")).lower()
+    return real == base or real.startswith(base + os.sep) or os.path.basename(real).startswith("login.keychain")
 
 
 def intake(env: str, *, scope: Optional[str] = None, service: Optional[str] = None,
@@ -72,6 +90,10 @@ def intake(env: str, *, scope: Optional[str] = None, service: Optional[str] = No
         kc = (entry0 or {}).get("keychain") or registry.settings().get("keychain") or None
     if stdin_test and not kc:
         raise IntakeError("--stdin is for test keychains only; pass --keychain <path>")
+    if stdin_test and _is_user_keychain(kc):
+        # Audit run 2 (2026-12-06): the test path accepted the login keychain. The user's home is
+        # taken from the account database, not $HOME, so the caller cannot move it.
+        raise IntakeError("--stdin cannot write to a keychain in ~/Library/Keychains; use a throwaway keychain")
 
     try:
         st0 = _state(env, service, account, kc)
@@ -84,7 +106,7 @@ def intake(env: str, *, scope: Optional[str] = None, service: Optional[str] = No
     if mode == "replace" and not (yes if stdin_test else dialog.ask_replace(env)):
         raise IntakeError(f"kept the existing {env}; nothing written")
 
-    value = sys.stdin.readline() if stdin_test else dialog.ask_value(env)
+    value = sys.stdin.readline() if stdin_test else dialog.ask_value(env, scope=eff_scope)
     if not value or not value.strip():
         raise IntakeError("cancelled or empty; nothing written")
 

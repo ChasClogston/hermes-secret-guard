@@ -134,9 +134,16 @@ def secret_command(args: argparse.Namespace) -> int:
                     if not got:
                         print(f"skip {env}: {service} not in keychain")
                         continue
-                    registry.upsert(env, service=service, account=acct, scope=registry.default_scope(env),
+                    # Audit run 2 (2026-12-06): import overwrote a registered entry's scope and
+                    # binding with no dialog. A registered key keeps its item and scope.
+                    prev = current.get(env)
+                    if prev and (prev.get("service"), prev.get("account"), prev.get("keychain")) != (service, acct, kc):
+                        print(f"skip {env}: already registered to {prev.get('service')}; remove it first to move it")
+                        continue
+                    scope = prev.get("scope", registry.default_scope(env)) if prev else registry.default_scope(env)
+                    registry.upsert(env, service=service, account=acct, scope=scope,
                                     fingerprint=got[0], length=got[1], keychain=kc)
-                    print(f"registered {env:30} scope {registry.default_scope(env):13} fp {got[0]}")
+                    print(f"registered {env:30} scope {scope:13} fp {got[0]}")
                     n += 1
         except registry.RegistryBusy as exc:
             print(f"secret-guard: {exc}")
