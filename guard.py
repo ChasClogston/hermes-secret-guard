@@ -2078,6 +2078,8 @@ _BARE_FILE_RE = re.compile(r"[^/]*\.[A-Za-z0-9_]{1,12}|id_(?:rsa|dsa|ecdsa|ed255
 
 
 _GUARD_NAME_RE = re.compile(r"secret[_-]guard", re.I)
+# 1.5.2: words that tie code to the guard's files, used to decide whether an unanchored glob counts.
+_GUARD_HINT_RE = re.compile(r"guard|secre|registry\.json|settings\.json|emit-secrets", re.I)
 _MUTATE_RE = re.compile(r"\bopen\s*\(|write|unlink|remove|rmtree|rename|replace|truncate|chmod|"
                         r"shutil|copy|move|os\.system|subprocess|>|rm\s|mv\s|\bdel\b|delete|symlink|"
                         # audit run 3, finding guard.py:check_code:_MUTATE_RE-misses-plugin-registry-api:
@@ -2159,11 +2161,22 @@ def check_code(code: str, _depth: int = 0) -> Optional[str]:
         return "code changes Secret Guard's own state or code"
     # audit run 3: a glob in a string (glob.glob('~/.hermes/secre?_guard/registry.json')) that could
     # name the guard's folders, in code that also changes files
+    # 1.5.2 (2026-12-14, Studio field finding, ISSUE-245): a relative glob literal was resolved
+    # against the gateway's own working folder (home), and `**` matches at any depth, so ordinary
+    # code such as `Path(folder).glob("*/*")` or `"**/ggml-*.bin"` next to an `open(...).write`
+    # was refused as changing the guard. A glob the code gives no anchor for (relative, or holding
+    # `**`) now counts only when it, or the code around it, names something guard-shaped. Anchored
+    # globs (`/…`, `~/…`, `$HOME/…`) without `**` are checked as before; so are hinted ones.
     if _MUTATE_RE.search(code):
+        hinted_code = bool(_GUARD_HINT_RE.search(code))
         for x in _CODE_LITERAL_RE.finditer(code):
             lit = x.group(1) if x.group(1) is not None else x.group(2)
-            if lit and _has_magic(lit) and ("/" in lit or lit.startswith("~")) and any(
-                    _guard_glob(lit, None, w) for w in ("state", "code", "ancestor")):
+            if not (lit and _has_magic(lit) and ("/" in lit or lit.startswith("~"))):
+                continue
+            anchored = lit.startswith(("/", "~", "$"))
+            if (not anchored or "**" in lit) and not (hinted_code or _GUARD_HINT_RE.search(lit)):
+                continue
+            if any(_guard_glob(lit, None, w) for w in ("state", "code", "ancestor")):
                 return "code changes Secret Guard's own state or code"
     if _depth < SHELL_MAX_DEPTH:
         for cmd in _code_launches(code):
