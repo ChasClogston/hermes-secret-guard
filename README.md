@@ -710,6 +710,13 @@ Secret Guard reduces exposure. It is not a sandbox and it does not certify anyth
   spaces. Whether Hermes core turns such a line into an upload is decided outside this plugin.
 - **Percent-encoding** is recognised one or two layers deep, whichever characters each layer
   encoded; three or more layers are not.
+- **Unanchored globs in code** (1.5.2): in inline code that also writes files, a glob with no
+  anchor (`*/*`, `**/x.bin`, anything holding `**`) is checked against the guard's folders only
+  when the glob or the code around it names something guard-shaped (`guard`, `secre`,
+  `registry.json`, `settings.json`, `emit-secrets`). Before, such globs were resolved against
+  Hermes's own working folder, so ordinary code like `Path(folder).glob("*/*")` next to a file
+  write was refused. Code that reaches the guard's files through a bare wildcard with no such word
+  anywhere is not caught by this rule; anchored globs (`~/.hermes/*/*`) still are.
 
 ## Tests
 

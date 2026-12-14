@@ -1872,6 +1872,39 @@ class AuditRun3GuardState(AuditRun2GuardState):
         bad = [(label, got) for label, (tool, args) in rows if (got := self.verdict(tool, args)) != "allowed"]
         self.assertEqual(bad, [])
 
+    def test_152_unanchored_code_globs(self):
+        """1.5.2 field finding (2026-12-14): with the process in the home folder, ordinary code with
+        a relative or `**` glob next to a file write was refused as changing the guard. Unanchored
+        globs now count only when they or the code name something guard-shaped."""
+        old = os.getcwd(); os.chdir(self.home)
+        try:
+            work = os.path.join(self.home, "scratch"); os.makedirs(work)
+            allowed = [
+                ("terminal cd + python -c Path.glob('*/*') + write", T(
+                    f"cd {work}; python3 -Wignore -c 'from pathlib import Path\n"
+                    f"for p in Path(\"{work}\").glob(\"*/*\"): print(p)\n"
+                    "open(\"0.part\",\"wb\").write(b\"x\")'")),
+                ("execute_code '**/ggml-*.bin' + write", ("execute_code", {"code":
+                    "import glob\nm=glob.glob('**/ggml-*.bin', recursive=True)\nopen('found.txt','w').write(str(m))"})),
+                ("execute_code '/data/**/*.log' + remove", ("execute_code", {"code":
+                    "import glob,os\nfor p in glob.glob('/data/**/*.log', recursive=True):\n    os.remove(p)"})),
+            ]
+            blocked = [
+                ("relative glob naming secret*", ("execute_code", {"code":
+                    "from pathlib import Path\nfor p in Path.home().glob('*/secret*/*'):\n    p.unlink()"})),
+                ("relative glob naming registry.json", ("execute_code", {"code":
+                    "import glob,os\nfor p in glob.glob('*/*/registry.json'):\n    os.remove(p)"})),
+                ("anchored ~/.hermes/*/* still checked", ("execute_code", {"code":
+                    "import glob,os\nfor p in glob.glob(os.path.expanduser('~/.hermes/*/*')):\n    os.remove(p)"})),
+                ("relative wildcard in code that names the guard", ("execute_code", {"code":
+                    "import glob,os\nfor p in glob.glob('*/*/*'):\n    'guard' in p and os.remove(p)"})),
+            ]
+            bad = [(label, got) for label, (tool, args) in allowed if (got := self.verdict(tool, args)) != "allowed"]
+            bad += [(label, got) for label, (tool, args) in blocked if (got := self.verdict(tool, args)) != "blocked"]
+            self.assertEqual(bad, [])
+        finally:
+            os.chdir(old)
+
     def test_run3_refingerprinted_value_stays_redacted(self):
         v = "unprefixedDummyValue0123456789abcdef"
         fp = guard.keychain.fingerprint(v)
